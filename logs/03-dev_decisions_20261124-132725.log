@@ -1,0 +1,84 @@
+=== 03-dev_decisions started 2026-11-24T13:27:25+01:00 ===
+Packages up to date
+python: Python 3.12.16
+settings: MAIN_MODEL=gpt BEST_CONDITION=B MAX_STEPS=10 REPS=3 MAIN_WORKFLOW=''
+Traceback (most recent call last):
+  File "<frozen runpy>", line 198, in _run_module_as_main
+  File "<frozen runpy>", line 88, in _run_code
+  File "/Users/merilinsousasilva/Documents/SemestersUZH/BachelorThesis/BachelorThesis_Code/runners/pipeline.py", line 192, in <module>
+    run(arg.split, arg.condition, arg.model, n=arg.n, k=arg.k, rewrite=not arg.no_rewrite)
+  File "/Users/merilinsousasilva/Documents/SemestersUZH/BachelorThesis/BachelorThesis_Code/runners/pipeline.py", line 164, in run
+    with RunLogger(mode="pipeline", model=model, condition=condition, split=split, prompt_hash=prom_hash, rewrite=rewrite, k=k, n_units=len(df)) as log:
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/merilinsousasilva/Documents/SemestersUZH/BachelorThesis/BachelorThesis_Code/llm/run_logger.py", line 136, in __exit__
+    self.close()
+  File "/Users/merilinsousasilva/Documents/SemestersUZH/BachelorThesis/BachelorThesis_Code/llm/run_logger.py", line 130, in close
+    (self.dir / "config.json").write_text(json.dumps(self.config, indent=2, default=str), encoding="utf-8")
+  File "/opt/homebrew/Cellar/python@3.12/3.12.16/Frameworks/Python.framework/Versions/3.12/lib/python3.12/pathlib.py", line 1047, in write_text
+    with self.open(mode='w', encoding=encoding, errors=errors, newline=newline) as f:
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.12/3.12.16/Frameworks/Python.framework/Versions/3.12/lib/python3.12/pathlib.py", line 1013, in open
+    return io.open(self, mode, buffering, encoding, errors, newline)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+FileNotFoundError: [Errno 2] No such file or directory: '/Users/merilinsousasilva/Documents/SemestersUZH/BachelorThesis/BachelorThesis_Code/runs/20261124-132730_pipeline_gpt_A/config.json'
+[1/60] E2I60.5292F: 780600 (label 854790)
+[2/60] E2H25.1061F: 480810 (label 854790)
+[3/60] E2G50.5500: 482370 (label 854790)
+[4/60] E2G21.5138F: 720711 (label 854790)
+[5/60] E2I36.7026F: 853590 (label 854790)
+[6/60] E2D90.2000: 392390 (label 854790)
+[7/60] E2F20.1150: 731822 (label 854790)
+[8/60] E2E80.3105F: 720927 (label 854790)
+[9/60] E2H25.1420F: 480810 (label 854790)
+[10/60] E2C21.1630: 848250 (label 854790)
+[11/60] E2D76.1690: 730799 (label 854790)
+[12/60] E2G50.5115F: 732690 (label 854790)
+[13/60] E2M21.1100: 392340 (label 854790)
+[14/60] E2E21.2237F: 730590 (label 854790)
+[15/60] E3CS000.1500R2991: 482390 (label 854790)
+[16/60] E2D47.4506F: 390422 (label 854790)
+[17/60] E2G21.2130: 441899 (label 854790)
+[18/60] E2E24.2213F: 730799 (label 854790)
+[19/60] E2G21.3056F: 722090 (label 854790)
+[20/60] E2D57.3010F: 392690 (label 854790)
+[21/60] E2D47.4261F: 391620 (label 854790)
+[22/60] E2F20.5220F: 732690 (label 854790)
+[23/60] E2D47.4222F: 730799 (label 854790)
+[24/60] E2D49.2031: 731450 (label 854790)
+[25/60] E2E24.2880F: 730799 (label 854790)
+[26/60] E2F26.2010F: 730690 (label 854790)
+[27/60] E2G21.5429F: 760612 (label 854790)
+[28/60] E2D21.U1.2090: 846242 (label 854790)
+[29/60] E2I60.3013F: 854511 (label 854790)
+[30/60] E2D21.2120: 830250 (label 854790)
+[31/60] E2I36.7024F: 853590 (label 854790)
+[32/60] E2D47.4343F: 392350 (label 854790)
+[33/60] E2G21.5388F: 722012 (label 854790)
+[34/60] E2D91.1010: 392690 (label 854790)
+[35/60] E2G21.5321F: 760611 (label 854790)
+[36/60] E2I27.1060: 848710 (label 854790)
+[37/60] E2E27.1030: 730799 (label 854790)
+[38/60] E2E21.2235F: 730539 (label 854790)
+[39/60] E2D46.4167F: 722211 (label 854790)
+[40/60] E2G31.6011F: 441300 (label 854790)
+[41/60] E2E31.3040F: 690919 (label 854790)
+[42/60] E2E21.2223F: 730890 (label 854790)
+[43/60] E2D76.2380: 391740 (label 854790)
+[44/60] E2G50.1230F: 854720 (label 854790)
+[45/60] E2D46.4231F: 722211 (label 854790)
+[46/60] E2I36.0303: 854449 (label 854790)
+[47/60] E2G41.1080F: 721391 (label 854790)
+[48/60] E2C21.7316F: 730590 (label 854790)
+[49/60] E2G21.3077F: 721129 (label 854790)
+[50/60] E2Z610.001.150F: 760611 (label 854790)
+[51/60] E2G50.2010: 441259 (label 854790)
+[52/60] E2E34.2401F: 480890 (label 854790)
+[53/60] E2C21.1230F: 848490 (label 854790)
+[54/60] E2G21.7419F: 441899 (label 854790)
+[55/60] E2D45.3000: 701020 (label 854790)
+[56/60] E2E24.1000: 730799 (label 854790)
+[57/60] E2F26.1599: 848049 (label 854790)
+[58/60] E2G21.1660F: 721922 (label 854790)
+[59/60] E2G31.9010F: 850519 (label 854790)
+[60/60] E2C21.1232F: 846211 (label 854790)
+Run saved as 20261124-132730_pipeline_gpt_A

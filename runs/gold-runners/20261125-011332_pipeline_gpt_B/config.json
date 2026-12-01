@@ -1,0 +1,14 @@
+{
+  "run_id": "20261125-011332_pipeline_gpt_B",
+  "mode": "pipeline",
+  "model": "gpt",
+  "condition": "B",
+  "split": "gold",
+  "prompt_hash": "f36aa787d220",
+  "index_built_at": "2026-11-15T19:30:00",
+  "started_at": "2026-11-25T00:13:32+00:00",
+  "rewrite": true,
+  "k": 8,
+  "n_units": 300,
+  "finished_at": "2026-11-25T01:29:32+00:00"
+}

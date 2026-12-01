@@ -1,0 +1,17 @@
+=== 03-dev_decisions started 2026-11-24T16:50:12+01:00 ===
+Packages up to date
+python: Python 3.12.16
+settings: MAIN_MODEL=gpt BEST_CONDITION=B MAX_STEPS=10 REPS=3 MAIN_WORKFLOW=''
+Traceback (most recent call last):
+  File "<frozen runpy>", line 198, in _run_module_as_main
+  File "<frozen runpy>", line 88, in _run_code
+  File "/Users/merilinsousasilva/Documents/SemestersUZH/BachelorThesis/BachelorThesis_Code/evaluation/evaluate.py", line 108, in <module>
+    main(a.split, a.name or a.split, a.compare, qualitative= not a.no_qualitative)
+  File "/Users/merilinsousasilva/Documents/SemestersUZH/BachelorThesis/BachelorThesis_Code/evaluation/evaluate.py", line 50, in main
+    tables["significance"] = M.compare_systems(df, list(combinations(systems, 2)))
+                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/merilinsousasilva/Documents/SemestersUZH/BachelorThesis/BachelorThesis_Code/evaluation/metrics.py", line 146, in compare_systems
+    if not out.empty():
+           ^^^^^^^^^^^
+TypeError: 'bool' object is not callable
+10 runs, 10 systems, 60 materials

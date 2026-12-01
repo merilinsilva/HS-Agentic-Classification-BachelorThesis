@@ -1,0 +1,4 @@
+=== 00-config started 2026-11-24T13:09:20+01:00 ===
+Packages up to date
+python: Python 3.12.16
+settings: MAIN_MODEL=gpt BEST_CONDITION=B MAX_STEPS=10 REPS=3 MAIN_WORKFLOW=''

@@ -1,0 +1,15 @@
+{
+  "run_id": "20261124-190246_agent_gpt_A",
+  "mode": "agent",
+  "model": "gpt",
+  "condition": "A",
+  "split": "gold",
+  "prompt_hash": "98dc399a6742",
+  "index_built_at": "2026-11-15T19:30:00",
+  "started_at": "2026-11-24T18:02:46+00:00",
+  "max_steps": 10,
+  "workflow": false,
+  "web": false,
+  "n_units": 300,
+  "finished_at": "2026-11-24T19:05:02+00:00"
+}

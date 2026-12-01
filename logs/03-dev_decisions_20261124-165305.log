@@ -1,0 +1,130 @@
+=== 03-dev_decisions started 2026-11-24T16:53:05+01:00 ===
+Packages up to date
+python: Python 3.12.16
+settings: MAIN_MODEL=gpt BEST_CONDITION=B MAX_STEPS=10 REPS=3 MAIN_WORKFLOW=''
+10 runs, 10 systems, 60 materials
+ accuracy -                           n_units  n_reps  correct_ch  correct_hd  correct  correct_top3  correct_accepted  invalid  no_decision   defer  forced  correct_sd  correct_top3_sd  correct_ci_low  correct_ci_high
+agent|gpt|B                    60       1      0.3500      0.3333   0.2833        0.5667            0.2833   0.0000          0.0  0.9667     0.0         NaN              NaN          0.1667           0.4000
+agent|gpt|B|workflow           60       1      0.3667      0.3167   0.2667        0.5667            0.2667   0.0000          0.0  0.9333     0.0         NaN              NaN          0.1500           0.3833
+agent|gpt|C                    60       1      0.2500      0.2500   0.2333        0.7500            0.2333   0.0000          0.0  0.8500     0.0         NaN              NaN          0.1333           0.3500
+agent|gpt|C|workflow           60       1      0.2000      0.1833   0.1667        0.6833            0.1667   0.0000          0.0  0.8500     0.0         NaN              NaN          0.0833           0.2667
+agent|gpt|A                    60       1      0.1833      0.1500   0.1167        0.1333            0.1167   0.0000          0.0  0.9667     0.0         NaN              NaN          0.0500           0.2000
+pipeline|gpt|B                 60       1      0.0833      0.0500   0.0500        0.1333            0.0500   0.0000          0.0  0.9500     0.0         NaN              NaN          0.0000           0.1167
+pipeline|gpt|C                 60       1      0.0500      0.0500   0.0500        0.0667            0.0500   0.0000          0.0  0.8000     0.0         NaN              NaN          0.0000           0.1167
+agent|gpt|A|workflow           60       1      0.1167      0.0833   0.0333        0.0833            0.0333   0.0000          0.0  0.9667     0.0         NaN              NaN          0.0000           0.0833
+pipeline|gpt|A                 60       1      0.1000      0.0500   0.0167        0.0833            0.0167   0.0000          0.0  0.9667     0.0         NaN              NaN          0.0000           0.0500
+pipeline|gpt|B|raw-query       60       1      0.0500      0.0167   0.0167        0.0500            0.0167   0.0167          0.0  0.9500     0.0         NaN              NaN          0.0000           0.0500
+ significance -                     system_a                  system_b   n   acc_a   acc_b  only_a_correct  only_b_correct       p  p_holm  significant
+0                agent|gpt|A      agent|gpt|A|workflow  60  0.1167  0.0333               5               0  0.0625  1.0000        False
+1                agent|gpt|A               agent|gpt|B  60  0.1167  0.2833               2              12  0.0129  0.3623        False
+2                agent|gpt|A      agent|gpt|B|workflow  60  0.1167  0.2667               5              14  0.0636  1.0000        False
+3                agent|gpt|A               agent|gpt|C  60  0.1167  0.2333               4              11  0.1185  1.0000        False
+4                agent|gpt|A      agent|gpt|C|workflow  60  0.1167  0.1667               4               7  0.5488  1.0000        False
+5                agent|gpt|A            pipeline|gpt|A  60  0.1167  0.0167               7               1  0.0703  1.0000        False
+6                agent|gpt|A            pipeline|gpt|B  60  0.1167  0.0500               4               0  0.1250  1.0000        False
+7                agent|gpt|A  pipeline|gpt|B|raw-query  60  0.1167  0.0167               7               1  0.0703  1.0000        False
+8                agent|gpt|A            pipeline|gpt|C  60  0.1167  0.0500               5               1  0.2188  1.0000        False
+9       agent|gpt|A|workflow               agent|gpt|B  60  0.0333  0.2833               1              16  0.0003  0.0118         True
+10      agent|gpt|A|workflow      agent|gpt|B|workflow  60  0.0333  0.2667               1              15  0.0005  0.0208         True
+11      agent|gpt|A|workflow               agent|gpt|C  60  0.0333  0.2333               1              13  0.0018  0.0641        False
+12      agent|gpt|A|workflow      agent|gpt|C|workflow  60  0.0333  0.1667               1               9  0.0215  0.5801        False
+13      agent|gpt|A|workflow            pipeline|gpt|A  60  0.0333  0.0167               2               1  1.0000  1.0000        False
+14      agent|gpt|A|workflow            pipeline|gpt|B  60  0.0333  0.0500               0               1  1.0000  1.0000        False
+15      agent|gpt|A|workflow  pipeline|gpt|B|raw-query  60  0.0333  0.0167               2               1  1.0000  1.0000        False
+16      agent|gpt|A|workflow            pipeline|gpt|C  60  0.0333  0.0500               2               3  1.0000  1.0000        False
+17               agent|gpt|B      agent|gpt|B|workflow  60  0.2833  0.2667               8               7  1.0000  1.0000        False
+18               agent|gpt|B               agent|gpt|C  60  0.2833  0.2333              11               8  0.6476  1.0000        False
+19               agent|gpt|B      agent|gpt|C|workflow  60  0.2833  0.1667              11               4  0.1185  1.0000        False
+20               agent|gpt|B            pipeline|gpt|A  60  0.2833  0.0167              17               1  0.0001  0.0065         True
+21               agent|gpt|B            pipeline|gpt|B  60  0.2833  0.0500              16               2  0.0013  0.0472         True
+22               agent|gpt|B  pipeline|gpt|B|raw-query  60  0.2833  0.0167              17               1  0.0001  0.0065         True
+23               agent|gpt|B            pipeline|gpt|C  60  0.2833  0.0500              15               1  0.0005  0.0208         True
+24      agent|gpt|B|workflow               agent|gpt|C  60  0.2667  0.2333              11               9  0.8238  1.0000        False
+25      agent|gpt|B|workflow      agent|gpt|C|workflow  60  0.2667  0.1667              11               5  0.2101  1.0000        False
+26      agent|gpt|B|workflow            pipeline|gpt|A  60  0.2667  0.0167              16               1  0.0003  0.0118         True
+27      agent|gpt|B|workflow            pipeline|gpt|B  60  0.2667  0.0500              15               2  0.0023  0.0799        False
+28      agent|gpt|B|workflow  pipeline|gpt|B|raw-query  60  0.2667  0.0167              16               1  0.0003  0.0118         True
+29      agent|gpt|B|workflow            pipeline|gpt|C  60  0.2667  0.0500              16               3  0.0044  0.1372        False
+30               agent|gpt|C      agent|gpt|C|workflow  60  0.2333  0.1667               5               1  0.2188  1.0000        False
+31               agent|gpt|C            pipeline|gpt|A  60  0.2333  0.0167              14               1  0.0010  0.0371         True
+32               agent|gpt|C            pipeline|gpt|B  60  0.2333  0.0500              12               1  0.0034  0.1128        False
+33               agent|gpt|C  pipeline|gpt|B|raw-query  60  0.2333  0.0167              14               1  0.0010  0.0371         True
+34               agent|gpt|C            pipeline|gpt|C  60  0.2333  0.0500              12               1  0.0034  0.1128        False
+35      agent|gpt|C|workflow            pipeline|gpt|A  60  0.1667  0.0167              10               1  0.0117  0.3516        False
+36      agent|gpt|C|workflow            pipeline|gpt|B  60  0.1667  0.0500               8               1  0.0391  1.0000        False
+37      agent|gpt|C|workflow  pipeline|gpt|B|raw-query  60  0.1667  0.0167              10               1  0.0117  0.3516        False
+38      agent|gpt|C|workflow            pipeline|gpt|C  60  0.1667  0.0500               8               1  0.0391  1.0000        False
+39            pipeline|gpt|A            pipeline|gpt|B  60  0.0167  0.0500               1               3  0.6250  1.0000        False
+40            pipeline|gpt|A  pipeline|gpt|B|raw-query  60  0.0167  0.0167               1               1  1.0000  1.0000        False
+41            pipeline|gpt|A            pipeline|gpt|C  60  0.0167  0.0500               1               3  0.6250  1.0000        False
+42            pipeline|gpt|B  pipeline|gpt|B|raw-query  60  0.0500  0.0167               3               1  0.6250  1.0000        False
+43            pipeline|gpt|B            pipeline|gpt|C  60  0.0500  0.0500               2               2  1.0000  1.0000        False
+44  pipeline|gpt|B|raw-query            pipeline|gpt|C  60  0.0167  0.0500               1               3  0.6250  1.0000        False
+ calibration -                            n  accuracy  mean_conf  ece_raw  brier_raw  ece_platt  brier_platt
+system                                                                                       
+agent|gpt|A               60    0.1167     0.5020   0.3853     0.2768     0.0030       0.1043
+agent|gpt|A|workflow      60    0.0333     0.4028   0.3695     0.1898     0.3695       0.1898
+agent|gpt|B               60    0.2833     0.5912   0.3078     0.2877     0.1908       0.2093
+agent|gpt|B|workflow      60    0.2667     0.5702   0.3035     0.2933     0.0438       0.1976
+agent|gpt|C               60    0.2333     0.6458   0.4125     0.3547     0.0010       0.1835
+agent|gpt|C|workflow      60    0.1667     0.6557   0.4890     0.3992     0.0438       0.1392
+pipeline|gpt|A            60    0.0167     0.4942   0.4775     0.2628     0.4775       0.2628
+pipeline|gpt|B            60    0.0500     0.5658   0.5158     0.3299     0.5158       0.3299
+pipeline|gpt|B|raw-query  60    0.0167     0.6037   0.5870     0.3769     0.5870       0.3769
+pipeline|gpt|C            60    0.0500     0.6847   0.6377     0.4762     0.6377       0.4762
+ agent_steps -                   system  n_steps   n  accuracy  forced
+0            agent|gpt|A        3   6    0.3333     0.0
+1            agent|gpt|A        4  19    0.1579     0.0
+2            agent|gpt|A        5  22    0.0000     0.0
+3            agent|gpt|A        6  12    0.1667     0.0
+4            agent|gpt|A        7   1    0.0000     0.0
+5   agent|gpt|A|workflow        3   9    0.2222     0.0
+6   agent|gpt|A|workflow        4  24    0.0000     0.0
+7   agent|gpt|A|workflow        5  15    0.0000     0.0
+8   agent|gpt|A|workflow        6   9    0.0000     0.0
+9   agent|gpt|A|workflow        7   1    0.0000     0.0
+10  agent|gpt|A|workflow        8   2    0.0000     0.0
+11           agent|gpt|B        3   6    0.3333     0.0
+12           agent|gpt|B        4  33    0.2727     0.0
+13           agent|gpt|B        5  17    0.2941     0.0
+14           agent|gpt|B        6   4    0.2500     0.0
+15  agent|gpt|B|workflow        3   3    0.3333     0.0
+16  agent|gpt|B|workflow        4  41    0.2927     0.0
+17  agent|gpt|B|workflow        5  10    0.3000     0.0
+18  agent|gpt|B|workflow        6   5    0.0000     0.0
+19  agent|gpt|B|workflow        7   1    0.0000     0.0
+20           agent|gpt|C        3   3    0.3333     0.0
+21           agent|gpt|C        4  39    0.2821     0.0
+22           agent|gpt|C        5  14    0.1429     0.0
+23           agent|gpt|C        6   2    0.0000     0.0
+24           agent|gpt|C        7   2    0.0000     0.0
+25  agent|gpt|C|workflow        3   1    0.0000     0.0
+26  agent|gpt|C|workflow        4  47    0.1489     0.0
+27  agent|gpt|C|workflow        5  10    0.3000     0.0
+28  agent|gpt|C|workflow        6   2    0.0000     0.0
+ errors - category                  correct  invalid_code  wrong_chapter  wrong_heading  wrong_subheading  wrong_but_label_seen  wrong_notes_not_checked
+system                                                                                                                                        
+agent|gpt|A                0.1167        0.0000         0.8167         0.0333            0.0333                0.0566                      0.0
+agent|gpt|A|workflow       0.0333        0.0000         0.8833         0.0333            0.0500                0.1379                      0.0
+agent|gpt|B                0.2833        0.0000         0.6500         0.0167            0.0500                0.4186                      0.0
+agent|gpt|B|workflow       0.2667        0.0000         0.6333         0.0500            0.0500                0.3864                      0.0
+agent|gpt|C                0.2333        0.0000         0.7500         0.0000            0.0167                0.6957                      0.0
+agent|gpt|C|workflow       0.1667        0.0000         0.8000         0.0167            0.0167                0.6200                      0.0
+pipeline|gpt|A             0.0167        0.0000         0.9000         0.0500            0.0333                0.0678                      1.0
+pipeline|gpt|B             0.0500        0.0000         0.9167         0.0333            0.0000                0.0877                      1.0
+pipeline|gpt|B|raw-query   0.0167        0.0167         0.9333         0.0333            0.0000                0.0169                      1.0
+pipeline|gpt|C             0.0500        0.0000         0.9500         0.0000            0.0000                0.0351                      1.0
+ retrieval_recall -                            n  recall@1  recall@3  recall@5  recall@8  label_seen_anywhere
+system                                                                                   
+agent|gpt|A               60    0.0000    0.0000    0.0000    0.0000               0.1667
+agent|gpt|A|workflow      60    0.0000    0.0000    0.0000    0.0000               0.1667
+agent|gpt|B               60    0.0000    0.0000    0.0000    0.0000               0.5833
+agent|gpt|B|workflow      60    0.0000    0.0000    0.0000    0.0000               0.5500
+agent|gpt|C               60    0.0000    0.0000    0.0000    0.0000               0.7667
+agent|gpt|C|workflow      60    0.0000    0.0000    0.0000    0.0000               0.6833
+pipeline|gpt|A            60    0.0000    0.0333    0.0667    0.0833               0.0833
+pipeline|gpt|B            60    0.0333    0.1000    0.1333    0.1333               0.1333
+pipeline|gpt|B|raw-query  60    0.0000    0.0167    0.0167    0.0333               0.0333
+pipeline|gpt|C            60    0.0333    0.0667    0.0833    0.0833               0.0833
+Results save in /Users/merilinsousasilva/Documents/SemestersUZH/BachelorThesis/BachelorThesis_Code/results/dev_decisions
+-- dev decision done, adapt settings and commit --

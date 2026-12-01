@@ -1,0 +1,11 @@
+,system_a,system_b,n,reps_a,reps_b,acc_a,acc_b,diff,diff_ci_low,diff_ci_high,p,only_a_correct_rep0,only_b_correct_rep0,p_mcnemar_rep0,p_holm,significant,p_mcnemar_rep0_holm
+0,baseline|majority|A,baseline|knn|B,300,1,1,0.22,0.38,0.16,0.11,0.2133,0.0,11,59,0.0,0.0005,True,0.0
+1,baseline|majority|A,pipeline|gpt|B,300,1,3,0.22,0.1022,-0.1178,-0.1711,-0.0589,0.0001,64,25,0.0,0.0005,True,0.0001
+2,baseline|majority|A,agent|gpt|B,300,1,3,0.22,0.1933,-0.0267,-0.0811,0.0322,0.3969,49,40,0.3966,0.4949,False,0.7931
+3,baseline|majority|A,fullcontext|gpt|B,300,1,3,0.22,0.0811,-0.1389,-0.1911,-0.0811,0.0,63,20,0.0,0.0005,True,0.0
+4,baseline|knn|B,pipeline|gpt|B,300,1,3,0.38,0.1022,-0.2778,-0.3311,-0.2233,0.0,98,11,0.0,0.0005,True,0.0
+5,baseline|knn|B,agent|gpt|B,300,1,3,0.38,0.1933,-0.1867,-0.2489,-0.1211,0.0,86,29,0.0,0.0005,True,0.0
+6,baseline|knn|B,fullcontext|gpt|B,300,1,3,0.38,0.0811,-0.2989,-0.3622,-0.2333,0.0,109,18,0.0,0.0005,True,0.0
+7,pipeline|gpt|B,agent|gpt|B,300,3,3,0.1022,0.1933,0.0911,0.0566,0.1311,0.0,11,41,0.0,0.0005,True,0.0001
+8,pipeline|gpt|B,fullcontext|gpt|B,300,3,3,0.1022,0.0811,-0.0211,-0.0556,0.0122,0.2474,19,15,0.6076,0.4949,False,0.7931
+9,agent|gpt|B,fullcontext|gpt|B,300,3,3,0.1933,0.0811,-0.1122,-0.1522,-0.0733,0.0,45,11,0.0,0.0005,True,0.0

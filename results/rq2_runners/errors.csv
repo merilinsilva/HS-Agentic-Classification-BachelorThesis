@@ -1,0 +1,6 @@
+system,correct,invalid_code,no_decision,wrong_chapter,wrong_heading,wrong_subheading,wrong_but_label_seen,wrong_notes_not_checked
+agent|gpt|B,0.19,0.0,0.0,0.3467,0.3333,0.13,0.3704,0.0
+baseline|knn|B,0.38,0.0,0.0,0.25,0.31,0.06,,
+baseline|majority|A,0.22,0.0,0.0,0.7767,0.0033,0.0,,
+fullcontext|gpt|B,0.0767,0.0033,0.0333,0.4433,0.3133,0.13,,
+pipeline|gpt|B,0.09,0.0,0.0,0.4667,0.3367,0.1067,0.1392,1.0

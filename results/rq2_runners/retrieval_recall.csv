@@ -1,0 +1,3 @@
+system,n,share_first_search_heading,recall@1,recall@3,recall@5,recall@8,label_seen_anywhere,hs6_accuracy
+agent|gpt|B,900,1.0,0.2244,0.3256,0.3878,0.39,0.5133,0.1933
+pipeline|gpt|B,900,0.0,0.0633,0.1078,0.1489,0.2167,0.2167,0.1022

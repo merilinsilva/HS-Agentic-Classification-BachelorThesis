@@ -1,0 +1,246 @@
+// This script loads the MDM material configuration data and exports extra material attributes.
+// I load the ET plant data, the product category and the configuration values (characteristics)
+// of the materials, update the app inventory log, and then export the weights, the alternative
+// units of measure, a profile of the characteristics per product category and the board format
+// codes as CSV files to my transfer folder.
+
+// I set the number, money, date and locale formats for this app.
+SET ThousandSep='’';
+SET DecimalSep='.';
+SET MoneyThousandSep='’';
+SET MoneyDecimalSep='.';
+SET MoneyFormat='CHF #’##0.00;CHF-#’##0.00';
+SET TimeFormat='hh:mm:ss';
+SET DateFormat='DD.MM.YYYY';
+SET TimestampFormat='DD.MM.YYYY hh:mm:ss[.fff]';
+SET FirstWeekDay=0;
+SET BrokenWeeks=0;
+SET ReferenceDay=4;
+SET FirstMonthOfYear=1;
+SET CollationLocale='de-CH';
+SET CreateSearchIndexOnReload=1;
+SET MonthNames='Jan.;Feb.;März;Apr.;Mai;Juni;Juli;Aug.;Sep.;Okt.;Nov.;Dez.';
+SET LongMonthNames='Januar;Februar;März;April;Mai;Juni;Juli;August;September;Oktober;November;Dezember';
+SET DayNames='Mo.;Di.;Mi.;Do.;Fr.;Sa.;So.';
+SET LongDayNames='Montag;Dienstag;Mittwoch;Donnerstag;Freitag;Samstag;Sonntag';
+SET NumericalAbbreviation='3:k;6:M;9:G;12:T;15:P;18:E;21:Z;24:Y;-3:m;-6:μ;-9:n;-12:p;-15:f;-18:a;-21:z;-24:y';
+
+
+// I load the ET plant data of the materials (plants starting with 5) with their configuration instance.
+Marc:
+LOAD
+    MATNR,
+    WERKS,
+    CUOBJ as INSTANCE
+FROM [lib://QlikView_Prod_QVDs/05_ETL/MARC.qvd]
+(qvd)
+Where Left(WERKS, 1) = '5';
+
+// I assign each material to a product category (board, components, paper or other).
+MARA:
+LOAD
+    MATNR,
+    if(wildmatch(MATNR, 'E1*') OR wildmatch(PRDHA, '51010*'), 'BOARD',
+    	if(wildmatch(MATNR, 'E2*') OR wildmatch(PRDHA, '51020*'), 'COMPONENTS',
+        if(wildmatch(MATNR, 'E3*') OR wildmatch(PRDHA, '51030*'), 'PAPER',
+        'OTHER'))) as Flag_Product_Category
+FROM [lib://QlikView_Prod_QVDs/05_ETL/MARA.qvd]
+(qvd)
+where exists(MATNR);
+
+// I load the configuration values of these instances.
+Config:
+LOAD
+    IN_RECNO,
+    VALFR,
+    INSTANCE,
+    OBJNR,
+    CRTIM,
+    UPTIM,
+    ATINN,
+    ATWRT,
+    ATFLV,
+    ATCOD
+FROM [lib://QlikView_Prod_QVDs/05_ETL/VC_Data.qvd]
+(qvd)
+Where Exists(INSTANCE);
+
+// I keep this filter on a single characteristic disabled:
+// INNER JOIN (Config)
+// LOAD * Inline [
+// 	ATINN
+//     000111
+// ];
+
+// I add the characteristic names.
+Left Join (Config)
+LOAD
+    ATINN,
+    ATNAM
+FROM [lib://QlikView_Prod_QVDs/05_ETL/CABN.qvd]
+(qvd);
+
+
+// I count the distinct characteristics per configuration instance.
+NumberOfCharacteristics:
+LOAD
+	INSTANCE,
+	Count(DISTINCT ATINN) as NumberOfCharacteristics
+	
+Resident Config
+Group by INSTANCE;
+
+// I set the variables for the app inventory log.
+SET QVDPath = "lib://QlikView_Prod_QVDs/";
+
+
+SET vReportOwner                                         = "";
+SET vReportOwner_SU                                = "tbd";
+SET vReportOwner_SAPCCC                      = "tbd";
+SET vApplicationId                                          = "MDM_08";
+SET vApplicationName                  = "MDM Material Configuration";
+SET vApplicationNickName         = "MDMVEND";
+SET vAppTopic1                                                               = "MDM material configuration report";
+SET vAppTopic2                                                               = "";
+SET vAppTopic3                                                               = "";
+SET vMaxChange                                                            = "";
+SET vNbrLoadStatus                                      = "0";
+
+
+// I build one inventory row for this app.
+ReportInventory:
+LOAD 
+                '$(vReportOwner)' as ReportOwner,
+                '$(vReportOwner_SU)' as ReportOwner_SU,
+                '$(vReportOwner_SAPCCC)' as ReportOwner_SAPCCC,
+                '$(vApplicationId)' as ApplicationId,
+                '$(vApplicationName)' as ApplicationName,
+                '$(vApplicationNickName)' as ApplicationNickName,
+                '$(vAppTopic1); $(vAppTopic2); $(vAppTopic3)' as ApplicationContent,
+                '$(vMaxChange)' as LastChangeDate,
+                Today() as DateScript,
+                $(vNbrLoadStatus) as LoadStatus,
+                'QlikSense' as Product,
+                'G-prg-Qlik_Stream_MDM' as AdGroupStream,
+                'tbd' as ADGroup, // I still need to update this.
+                '' as Remark
+AutoGenerate (1);
+
+// I check if the inventory file already exists; if so, I replace my app's row and append.
+IF FileSize('$(QVDPath)00_Logfiles\App_Inventory\InventoryData.qvd') > 0 THEN
+
+                t:
+                NoConcatenate
+                LOAD * FROM [$(QVDPath)00_Logfiles\App_Inventory\InventoryData.qvd] (qvd)
+                Where ApplicationId <> '$(vApplicationId)';
+
+                Concatenate (t)
+                LOAD * Resident ReportInventory;
+                
+                Drop Table ReportInventory;
+                RENAME Table t To ReportInventory;
+                
+END IF
+
+// I store the inventory and drop the table.
+Store ReportInventory Into [$(QVDPath)00_Logfiles\App_Inventory\InventoryData.qvd];
+Drop Table ReportInventory;
+
+// From here on I export additional material attributes for the HS code file.
+// I added this section before "Exit script;" in the MDM Material Configuration app.
+// I write all my export files to this folder.
+LET vOut = 'lib://W-Transfer (wicor_nob6702)/Transfer/Qlik-Meri';
+
+// 1) I export weight and size from the material master (all E materials, not only the configured ones).
+Mat_Weights:
+LOAD
+    MATNR,
+    BRGEW AS [MARA Gross weight],
+    NTGEW AS [MARA Net weight],
+    GEWEI AS [MARA Weight unit],
+    VOLUM AS [MARA Volume],
+    VOLEH AS [MARA Volume unit],
+    GROES AS [MARA Size/dimensions],
+    MEINS AS [MARA Base unit]
+FROM [lib://QlikView_Prod_QVDs/05_ETL/MARA.qvd]
+(qvd)
+WHERE Left(MATNR, 1) = 'E';
+
+// I store the weights as CSV and drop the table.
+STORE Mat_Weights INTO [$(vOut)/Material_Weights.csv] (txt);
+DROP TABLE Mat_Weights;
+
+// 2) I export the weight per unit from the alternative units of measure (e.g. 1 ST = 22.68 KG), if MARM exists.
+IF NOT IsNull(FileSize('lib://QlikView_Prod_QVDs/05_ETL/MARM.qvd')) THEN
+    Mat_UoM:
+    LOAD
+        MATNR,
+        MEINH AS [MARM Alt unit],
+        UMREZ AS [MARM Numerator],
+        UMREN AS [MARM Denominator],
+        BRGEW AS [MARM Gross weight],
+        GEWEI AS [MARM Weight unit]
+    FROM [lib://QlikView_Prod_QVDs/05_ETL/MARM.qvd]
+    (qvd)
+    WHERE Left(MATNR, 1) = 'E';
+
+    // I store the units of measure as CSV and drop the table.
+    STORE Mat_UoM INTO [$(vOut)/Material_UoM.csv] (txt);
+    DROP TABLE Mat_UoM;
+ELSE
+    TRACE >>> MARM.qvd not found in 05_ETL;
+ENDIF
+
+// 3) I check which characteristics the configured components / parts actually have.
+// I map each material to its product category.
+Map_MatCat:
+MAPPING LOAD MATNR, Flag_Product_Category RESIDENT MARA;
+
+// I map each configuration instance to the product category of its material.
+Map_InstCat:
+MAPPING LOAD DISTINCT INSTANCE, ApplyMap('Map_MatCat', MATNR, 'OTHER')
+RESIDENT Marc
+WHERE Len(Trim(INSTANCE)) > 0;
+
+// I count per category and characteristic how many instances use it and show sample and min/max values.
+Char_Profile:
+LOAD
+    Category,
+    ATNAM,
+    Count(DISTINCT INSTANCE) AS Instances,
+    MinString(ATWRT)         AS Sample_Text,
+    Min(ATFLV)               AS Min_Num,
+    Max(ATFLV)               AS Max_Num
+GROUP BY Category, ATNAM;
+LOAD
+    ApplyMap('Map_InstCat', INSTANCE, 'unknown') AS Category,
+    ATNAM,
+    INSTANCE,
+    ATWRT,
+    ATFLV
+RESIDENT Config;
+
+// I store the characteristic profile as CSV and drop the table.
+STORE Char_Profile INTO [$(vOut)/Config_Characteristic_Profile.csv] (txt);
+DROP TABLE Char_Profile;
+
+// 4) I export the board format codes: format code -> length / width.
+// I connect to SAP to read the format table.
+LIB CONNECT TO 'SAP P10_100';
+
+ZZVC_E1_FORMAT:
+LOAD
+    Trim(FCODE) AS FCODE,
+    LENGTH_MM,
+    WIDTH_MM,
+    LENGTH_IN,
+    WIDTH_IN;
+SQL SELECT FCODE, LENGTH_MM, WIDTH_MM, LENGTH_IN, WIDTH_IN
+FROM ZZVC_E1_FORMAT;
+
+// I store the format codes as CSV and drop the table.
+STORE ZZVC_E1_FORMAT INTO [$(vOut)/ZZVC_E1_FORMAT.csv] (txt);
+DROP TABLE ZZVC_E1_FORMAT;
+
+// I stop the script here.
+Exit script;

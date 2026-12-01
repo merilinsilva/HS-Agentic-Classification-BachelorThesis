@@ -1,0 +1,3213 @@
+// This script builds the bill of material (BOM) chains for all active E materials.
+// I load the active materials, extract the SAP tables I need (Z-table, plants, production
+// order components, board variant tables, cost estimates) and explode the BOMs over several
+// levels per root material. On the way I resolve class items with single-member classes,
+// Z-tables, characteristic matches, configurations, production orders, cost estimates and a
+// pulp shortcut. At the end I write one row per complete chain (root -> leaf), the full
+// explosion and several review files as CSV to my transfer folder.
+
+// I set the number, money, date and locale formats for this app.
+SET ThousandSep="'";
+SET DecimalSep='.';
+SET MoneyThousandSep="'";
+SET MoneyDecimalSep='.';
+SET MoneyFormat="CHF #'##0.00;CHF -#'##0.00";
+SET TimeFormat='hh:mm:ss';
+SET DateFormat='DD.MM.YYYY';
+SET TimestampFormat='DD.MM.YYYY hh:mm:ss[.fff]';
+SET FirstWeekDay=0;
+SET BrokenWeeks=0;
+SET ReferenceDay=4;
+SET FirstMonthOfYear=1;
+SET CollationLocale='de-CH';
+SET CreateSearchIndexOnReload=1;
+SET MonthNames='Jan;Feb;Mrz;Apr;Mai;Jun;Jul;Aug;Sep;Okt;Nov;Dez';
+SET LongMonthNames='Januar;Februar;März;April;Mai;Juni;Juli;August;September;Oktober;November;Dezember';
+SET DayNames='Mo;Di;Mi;Do;Fr;Sa;So';
+SET LongDayNames='Montag;Dienstag;Mittwoch;Donnerstag;Freitag;Samstag;Sonntag';
+SET NumericalAbbreviation='3:k;6:M;9:G;12:T;15:P;18:E;21:Z;24:Y;-3:m;-6:μ;-9:n;-12:p;-15:f;-18:a;-21:z;-24:y';
+
+// First I load the active E materials from MARA, using the cross-plant material status (MSTAE).
+// I treat status 02 or empty as active and 09 as blocked.
+MARA_Active:
+LOAD DISTINCT
+    Trim(MATNR) AS %Material_ID
+FROM [lib://QlikView_Prod_QVDs/10_Common/MARA.qvd]
+(qvd)
+WHERE Left(Trim(MATNR), 1) = 'E'
+  AND (Len(Trim(MSTAE)) = 0 OR Trim(MSTAE) = '02');
+
+// I log how many active E materials I found.
+LET vActiveMara = NoOfRows('MARA_Active');
+TRACE >>> Active E materials in MARA: $(vActiveMara);
+
+// I load the material dimension and keep only the E materials that are active in MARA.
+Material:
+LOAD
+    %Material_ID,
+    Material_Nr,
+    "Material Name Classification",
+    "Material Characteristics",
+    "Brand Name",
+    "Grade Code",
+    "TH (mm)",
+    "Density (g/cm3)",
+    "Product Standard",
+    "Standard roll size",
+    "Production plant 2",
+    "Production plant 3",
+    "Vendor / 3rd party",
+    "Global Product Manager",
+    "Customer SPEC",
+    "Thermal Upgrade System",
+    "Paper colour",
+    Nitrogen,
+    "Print variant",
+    Texture,
+    "Number of Plies",
+    "Number of folds",
+    "Air Permeability",
+    "Laminate Structure",
+    "POWER/DISSIPATION FACTOR",
+    "Status info",
+    "Product Category",
+    "Grade Name",
+    "Production plant 1",
+    "Grade Code (external)",
+    "Board machine",
+    MATERIAL_D,
+    MATERIAL_E,
+    MATERIAL_F,
+    MATERIAL_UKR,
+    Material,
+    "Material Text",
+    %ProductHierarchy_ID_MasterData,
+    Material_Type_SAP,
+    "Material Group",
+    "Material Type",
+    "Materialgroup 1",
+    "Materialgroup 2",
+    "Materialgroup 2 EN",
+    "Materialgroup 2 DE",
+    "Materialgroup 3",
+    "Material Name"
+FROM [lib://QlikView_Prod_QVDs/20_ETBA/99_Dimensional_Model/03_Dimensions/Material.qvd]
+(qvd)
+WHERE Left([%Material_ID], 1) = 'E'
+  AND Exists(%Material_ID)
+;
+
+// I drop the helper table, because I only needed it as a filter.
+DROP TABLE MARA_Active;
+
+// I log how many materials are left after the status filter.
+LET vMaterialRows = NoOfRows('Material');
+TRACE >>> Material rows after MSTAE filter: $(vMaterialRows);
+
+// Section 4: I extract the SAP tables I need (V5.2):
+//   - the Z-table ZZVC_E3_GR_GRAMM and the plants (T001W)
+//   - the production order components (RESB), including completed orders
+//   - the board variant tables E1B_GRADE_THICKN / E1B_GRADE_THICKN9
+//   - the released standard cost estimates (KEKO / CKIS)
+// I have to run this before Section 5.
+// I reload each block from SAP when its switch is 1 or when its QVD is missing.
+// I switch the SAP blocks on (1) or off (0).
+SET vRefreshSAP    = 1;   // I reload the Z-table, plants and RESB with this switch. I set it to 0 after this run.
+SET vRefreshVarTab = 0;   // I reload the board variant tables with this switch.
+SET vRefreshCost   = 0;   // I reload the cost estimates with this switch.
+
+// I set the earliest RESB date and my output folder.
+LET vResbFrom = '20100101';   // If the RESB load runs out of memory, I use '20180101' instead.
+LET vOut      = 'lib://W-Transfer (wicor_nob6702)/Transfer/Qlik-Meri';
+
+// If one of my stored QVDs is missing, I refresh from SAP anyway.
+LET vMissingQvd = If(IsNull(FileSize('$(vOut)/ZZVC_E3_GR_GRAMM.qvd')) OR IsNull(FileSize('$(vOut)/T001W.qvd')) OR IsNull(FileSize('$(vOut)/RESB_Orders.qvd')), 1, 0);
+
+IF $(vRefreshSAP) = 0 AND $(vMissingQvd) = 1 THEN
+    TRACE >>> Stored SAP extracts incomplete, refreshing from SAP;
+    SET vRefreshSAP = 1;
+ENDIF
+
+// Otherwise I reuse the stored extracts and log how old the RESB extract is.
+IF $(vRefreshSAP) = 0 THEN
+    LET vResbAge = QvdCreateTime('$(vOut)/RESB_Orders.qvd');
+    TRACE >>> Using stored SAP extracts (RESB from $(vResbAge));
+ENDIF
+
+// I load the Z-table, the plants and the production order components from SAP.
+IF $(vRefreshSAP) = 1 THEN
+
+    LIB CONNECT TO 'SAP P10_100';
+
+    // I load the pulp / recycling / waste selection per plant, grade and thickness code.
+    ZZVC_E3_GR_GRAMM:
+    LOAD *;
+    SQL SELECT * FROM ZZVC_E3_GR_GRAMM;
+
+    STORE ZZVC_E3_GR_GRAMM INTO [$(vOut)/ZZVC_E3_GR_GRAMM.qvd] (qvd);
+    DROP TABLE ZZVC_E3_GR_GRAMM;
+
+    // I load the plant master.
+    T001W:
+    LOAD *;
+    SQL SELECT WERKS, NAME1, ORT01, LAND1 FROM T001W;
+
+    STORE T001W INTO [$(vOut)/T001W.qvd] (qvd);
+
+    // I collect the ET plants (starting with 5) so I can loop over them.
+    Plant_Loop:
+    LOAD DISTINCT Trim(WERKS) AS Plant_Loop
+    RESIDENT T001W
+    WHERE Left(Trim(WERKS), 1) = '5'
+      AND Trim(WERKS) <> '5D1X';
+
+    DROP TABLE T001W;
+
+    // I load the production order components with one SAP query per plant.
+    // I KEEP reservations with the deletion flag (XLOEK = X): SAP sets this flag
+    // when an order is completed, so they are the history of which BOM items
+    // the configuration selected.
+    FOR i = 1 TO FieldValueCount('Plant_Loop')
+
+        LET vPlant = FieldValue('Plant_Loop', $(i));
+
+        RESB_Orders:
+        LOAD *
+        WHERE Len(Trim(AUFNR)) > 0;
+        SQL SELECT RSNUM, RSPOS, AUFNR, MATNR, WERKS, BAUGR, DUMPS, POSTP,
+                   BDMNG, MEINS, BDTER, XLOEK, KZEAR, SHKZG
+        FROM RESB
+        WHERE WERKS = '$(vPlant)'
+          AND BDTER >= '$(vResbFrom)';
+
+        LET vRows = Alt(NoOfRows('RESB_Orders'), 0);
+        TRACE >>> RESB after plant $(vPlant): $(vRows) rows total;
+
+    NEXT i
+
+    DROP TABLE Plant_Loop;
+
+    // I only replace the stored RESB QVD when SAP returned rows.
+    IF Alt(NoOfRows('RESB_Orders'), 0) > 0 THEN
+        STORE RESB_Orders INTO [$(vOut)/RESB_Orders.qvd] (qvd);
+        DROP TABLE RESB_Orders;
+    ELSE
+        TRACE >>> WARNING: RESB returned no rows, stored RESB_Orders.qvd was not replaced;
+    ENDIF
+
+ENDIF
+
+// I load the board variant tables: the pulp group (GRP) per board grade and thickness.
+IF $(vRefreshVarTab) = 1 OR IsNull(FileSize('$(vOut)/Board_VarTab.qvd')) THEN
+
+    LIB CONNECT TO 'SAP P10_100';
+
+    // I read the headers of the variant tables to get their internal numbers.
+    VT_Head:
+    LOAD
+        Trim(VTINT) AS VTINT,
+        Trim(VTNAM) AS VTNAM;
+    SQL SELECT VTINT, VTNAM
+    FROM CUVTAB
+    WHERE VTNAM = 'E1B_GRADE_THICKN'
+       OR VTNAM = 'E1B_GRADE_THICKN9';
+
+    // For each variant table I load the text values and the numeric values.
+    FOR i = 1 TO FieldValueCount('VTINT')
+
+        LET vVtint = FieldValue('VTINT', $(i));
+
+        VT_Raw:
+        LOAD
+            Trim(VTINT)  AS VTINT,
+            Trim(SLNID)  AS SLNID,
+            Trim(ATINN)  AS ATINN,
+            Trim(VALC)   AS VT_ValC,
+            Null()       AS VT_From,
+            Null()       AS VT_To,
+            'C'          AS VT_Type;
+        SQL SELECT VTINT, SLNID, ATINN, VALC
+        FROM CUVTAB_VALC
+        WHERE VTINT = '$(vVtint)';
+
+        CONCATENATE (VT_Raw)
+        LOAD
+            Trim(VTINT)  AS VTINT,
+            Trim(SLNID)  AS SLNID,
+            Trim(ATINN)  AS ATINN,
+            Null()       AS VT_ValC,
+            VAL_FROM     AS VT_From,
+            VAL_TO       AS VT_To,
+            'N'          AS VT_Type;
+        SQL SELECT VTINT, SLNID, ATINN, VAL_FROM, VAL_TO
+        FROM CUVTAB_VALN
+        WHERE VTINT = '$(vVtint)';
+
+        TRACE >>> Variant table $(vVtint) loaded;
+
+    NEXT i
+
+    // I add the table name and the characteristic name and description.
+    LEFT JOIN (VT_Raw)
+    LOAD VTINT, VTNAM RESIDENT VT_Head;
+
+    DROP TABLE VT_Head;
+
+    Tmp_Atinn:
+    LOAD DISTINCT ATINN AS Tmp_Atinn RESIDENT VT_Raw;
+
+    LEFT JOIN (VT_Raw)
+    LOAD
+        Trim(ATINN) AS ATINN,
+        Trim(ATNAM) AS ATNAM
+    WHERE Exists(Tmp_Atinn, Trim(ATINN));
+    SQL SELECT ATINN, ATNAM FROM CABN;
+
+    LEFT JOIN (VT_Raw)
+    LOAD
+        Trim(ATINN) AS ATINN,
+        Trim(ATBEZ) AS ATBEZ
+    WHERE Exists(Tmp_Atinn, Trim(ATINN));
+    SQL SELECT ATINN, ATBEZ FROM CABNT WHERE SPRAS = 'E';
+
+    DROP TABLE Tmp_Atinn;
+
+    // I log the number of values and store the variant tables as QVD and CSV.
+    LET vVtRows = Alt(NoOfRows('VT_Raw'), 0);
+    TRACE >>> Board variant tables: $(vVtRows) values;
+
+    STORE VT_Raw INTO [$(vOut)/Board_VarTab.qvd] (qvd);
+    STORE VT_Raw INTO [$(vOut)/Board_VarTab.csv] (txt);
+    DROP TABLE VT_Raw;
+
+ENDIF
+
+// I load the standard cost estimates (KEKO header + CKIS items).
+// I use them because the cost estimate contains the BOM as SAP exploded it,
+// with the configuration and class items already resolved.
+IF $(vRefreshCost) = 1 OR IsNull(FileSize('$(vOut)/Cost_Items.qvd')) THEN
+
+    LIB CONNECT TO 'SAP P10_100';
+
+    // I remember today's date in SAP format.
+    LET vCostToday = Date(Today(), 'YYYYMMDD');
+
+    // I convert an SAP date (date or 'YYYYMMDD' text) into 'YYYYMMDD' text.
+    SET vSapDay = Date(Alt(Date#(Text($1), 'YYYYMMDD'), Date#(Text($1), 'YYYY-MM-DD'), Num($1)), 'YYYYMMDD');
+
+    // I load the released standard cost estimates (costing variant PPC1) that are valid today for the ET plants.
+    Cost_Head_All:
+    LOAD
+        Trim(KALNR)                 AS K_KALNR,
+        Text($(vSapDay(KADKY)))     AS K_KADKY,
+        Trim(TVERS)                 AS K_TVERS,
+        Trim(BWVAR)                 AS K_BWVAR,
+        Trim(MATNR)                 AS K_Mat,
+        Trim(WERKS)                 AS K_Plant,
+        LOSGR                       AS K_Lot;
+    SQL SELECT KALNR, KADKY, TVERS, BWVAR, MATNR, WERKS, LOSGR
+    FROM KEKO
+    WHERE KLVAR = 'PPC1'
+      AND FEH_STA = 'FR'
+      AND BZOBJ = '0'
+      AND BIDAT >= '$(vCostToday)'
+      AND WERKS LIKE '5%';
+
+    // I keep only the latest cost estimate per material and plant.
+    INNER JOIN (Cost_Head_All)
+    LOAD K_Mat, K_Plant, MaxString(K_KADKY) AS K_KADKY
+    RESIDENT Cost_Head_All
+    GROUP BY K_Mat, K_Plant;
+
+    LET vCostHeads = Alt(NoOfRows('Cost_Head_All'), 0);
+    TRACE >>> Cost estimates (latest released per material/plant): $(vCostHeads);
+
+    // I load the items (material items only) and read them per costing date.
+    Tmp_KDays:
+    LOAD DISTINCT K_KADKY AS K_Day RESIDENT Cost_Head_All;
+
+    FOR i = 1 TO FieldValueCount('K_Day')
+
+        LET vKDay = FieldValue('K_Day', $(i));
+
+        Cost_Items_Raw:
+        LOAD
+            Trim(KALNR)                 AS K_KALNR,
+            Text($(vSapDay(KADKY)))     AS K_KADKY,
+            Trim(TVERS)                 AS K_TVERS,
+            Trim(BWVAR)                 AS K_BWVAR,
+            Trim(POSNR)                 AS K_Pos,
+            Trim(MATNR)                 AS K_Comp,
+            Trim(WERKS)                 AS K_CompPlant,
+            MENGE                       AS K_Qty,
+            Trim(MEEHT)                 AS K_Unit;
+        SQL SELECT KALNR, KADKY, TVERS, BWVAR, POSNR, MATNR, WERKS, MENGE, MEEHT
+        FROM CKIS
+        WHERE KADKY = '$(vKDay)'
+          AND TYPPS = 'M'
+          AND BZOBJ = '0';
+
+    NEXT i
+
+    DROP TABLE Tmp_KDays;
+
+    // I keep only the items of the selected cost estimates.
+    INNER JOIN (Cost_Items_Raw)
+    LOAD K_KALNR, K_KADKY, K_TVERS, K_BWVAR, K_Mat, K_Plant, K_Lot
+    RESIDENT Cost_Head_All;
+
+    DROP TABLE Cost_Head_All;
+
+    LET vCostItems = Alt(NoOfRows('Cost_Items_Raw'), 0);
+    TRACE >>> Cost estimate material items: $(vCostItems);
+
+    // I store the cost estimate items for the explosion.
+    STORE Cost_Items_Raw INTO [$(vOut)/Cost_Items.qvd] (qvd);
+    DROP TABLE Cost_Items_Raw;
+
+ENDIF
+
+// Section 5: I explode the BOM over several levels per root material (V5.2).
+//  - I use BOM usage 3, alternative 01, and only the item states valid today (STPO + STAS).
+//  - For configured variants without their own BOM I use the BOM of their configurable
+//    material (Config_FMATs.SELF_CLASS, e.g. E3RO -> E3RO.X).
+//  - I resolve class items in this order:
+//    A)  single-member class
+//    A2) Z-table ZZVC_E3_GR_GRAMM via the material number (paper production)
+//    B1) unique characteristic match on the direct parent
+//    then inside the explosion, first for the parent and then for the root:
+//    O)  member of the class consumed in production orders
+//    CF) configuration (Config_FMATs): Z-table via grade + thickness (paper),
+//        board variant tables E1B_GRADE_THICKN(9) via grade + thickness (board),
+//        then a unique match of the configuration values against the members
+//    B2) unique characteristic match on the root
+//    otherwise I use the placeholder "[CLASS]"
+//  - V5.0 cost estimate (K): for a material/plant with class items and a released
+//    standard cost estimate (KEKO/CKIS) I use the cost estimate items instead of
+//    its BOM, because SAP has already resolved the configuration there. I do this first.
+//  - V4.0 pulp shortcut (P): I use the extended paper Z-table (other mill, grade only)
+//    and the "common pulp" of the candidate members (sheets, rolls).
+//  - V4.0 producing plant (X): for materials without a BOM in the chain plant I use
+//    the BOM of the plant where they are produced.
+//  - V4.0: I label classes without members as "not used", not as "unresolved".
+//  - I detect the leaves per plant and guard the number of rows per level.
+// I set the limits and parameters of the explosion.
+SET vMaxBOMLevel     = 15;
+SET vMaxRowsPerLevel = 2000000;
+SET vMinPulpShare    = 0.8;   // For the common pulp I require this share of candidate members with a known pulp.
+SET vPulpHops        = 6;     // For the common pulp I search this many BOM levels below a member.
+SET vPEdges          = Edges;     // I use these edges to find the pulp of class members.
+SET vMaxClassDepth   = 5;
+// I define today's date and the paths of my input and output files.
+LET vToday = Num(Today());
+LET vOut   = 'lib://W-Transfer (wicor_nob6702)/Transfer/Qlik-Meri';
+LET vC200  = 'lib://QlikView_Prod_QVDs/05_ETL/Material_Classification_200.qvd';
+LET vC001  = 'lib://QlikView_Prod_QVDs/05_ETL/Material_Classification.qvd';
+LET vZZVC  = '$(vOut)/ZZVC_E3_GR_GRAMM.qvd';
+LET vRESB  = '$(vOut)/RESB_Orders.qvd';
+LET vT001W = '$(vOut)/T001W.qvd';
+LET vAFPO  = 'lib://QlikView_Prod_QVDs/10_Common/AFPO.qvd';
+LET vCfg   = 'lib://QlikView_Prod_QVDs/20_ETBA/99_Dimensional_Model/03_Dimensions/Config_FMATs.qvd';
+LET vBoardVT = '$(vOut)/Board_VarTab.qvd';
+LET vCost    = '$(vOut)/Cost_Items.qvd';
+
+// I normalize SAP numbers (I strip the leading zeros from purely numeric ones).
+SET vNormMat = If(Len(Trim($1)) > 0 AND Len(PurgeChar(Trim($1), '0123456789')) = 0, Mid(Trim($1), FindOneOf(Trim($1), '123456789')), Trim($1));
+
+// I turn an SAP date into a date number; this works for 'YYYYMMDD' text and for real dates.
+SET vDatNum = Alt(Num(Date#($1, 'YYYYMMDD')), Num($1));
+
+// I turn a characteristic value into comparable text (numeric values are rounded).
+SET vCharVal = If(Len(Trim(ATWRT)) > 0, Upper(Trim(ATWRT)), Text(Num(Round(ATFLV, 0.000001), '0.######')));
+
+// I read a numeric value (number or numeric text) and also turn it into comparable text.
+SET vNumVal = If(IsNum($1), $1, Num#(Trim($1)));
+SET vNumTxt = If(Len(Trim($1)) = 0, Null(), Text(Num(Round(If(IsNum($1), $1, Num#(Trim($1))), 0.000001), '0.######')));
+
+// I drop a table only if it exists, so the script does not fail.
+SUB DropIfExists(vTab)
+    IF NOT IsNull(TableNumber('$(vTab)')) THEN
+        DROP TABLE [$(vTab)];
+    ENDIF
+END SUB
+
+// In this sub I match the configuration: context values (Cfg_CV) against class member values (Cfg_MV).
+// Per tier, every class has a fixed set of compared characteristics (Cfg_CC).
+// A context needs values for all of them; I take a member when its values are
+// identical on all of them and no other member of the class has the same values.
+// With vKeyOnly = 0 I compare all mapped characteristics, with 1 only grade + thickness.
+// I skip keys that are already in Cfg_Match.
+SUB CfgSig(vSource, vKeyOnly)
+
+    // I collect the compared characteristics of this tier: CLINT|ATINN pairs and their number per class.
+    T_Pairs:
+    LOAD DISTINCT
+        K_CLINT & '|' & K_ATINN AS Tier_Pair
+    RESIDENT Cfg_CC
+    WHERE $(vKeyOnly) = 0 OR K_Key = 1;
+
+    // I count the compared characteristics per class.
+    T_ClassN:
+    LOAD
+        K_CLINT                  AS N_CLINT,
+        Count(DISTINCT K_ATINN)  AS N_Chars
+    RESIDENT Cfg_CC
+    WHERE $(vKeyOnly) = 0 OR K_Key = 1
+    GROUP BY K_CLINT;
+
+    // I build the member signatures.
+    T_MSig:
+    LOAD
+        MV_CLINT                AS M_CLINT,
+        MV_Member               AS M_Member,
+        MV_CLINT & '|' & Concat(DISTINCT MV_ATINN & '=' & MV_Val, '|', Num#(MV_ATINN)) AS J_Sig,
+        Count(DISTINCT MV_ATINN) AS M_N
+    RESIDENT Cfg_MV
+    WHERE Exists(Tier_Pair, MV_CLINT & '|' & MV_ATINN)
+    GROUP BY MV_CLINT, MV_Member;
+
+    LET vMSig = Alt(NoOfRows('T_MSig'), 0);
+    TRACE >>> $(vSource): member signatures $(vMSig);
+
+    // I build the context signatures.
+    T_CSig:
+    LOAD
+        Cfg_Ctx                 AS C_Ctx,
+        Cfg_Plant               AS C_Plant,
+        CC_CLINT                AS C_CLINT,
+        CC_CLINT & '|' & Concat(DISTINCT CC_ATINN & '=' & Cfg_Val, '|', Num#(CC_ATINN)) AS J_Sig,
+        Count(DISTINCT CC_ATINN) AS C_N
+    RESIDENT Cfg_CV
+    WHERE Exists(Tier_Pair, CC_CLINT & '|' & CC_ATINN)
+      AND NOT Exists(CF_Key, Cfg_Ctx & '|' & Cfg_Plant & '|' & CC_CLINT)
+    GROUP BY Cfg_Ctx, Cfg_Plant, CC_CLINT;
+
+    LET vCSig = Alt(NoOfRows('T_CSig'), 0);
+    TRACE >>> $(vSource): context signatures $(vCSig);
+
+    DROP TABLE T_Pairs;
+
+    IF $(vMSig) > 0 AND $(vCSig) > 0 THEN
+
+        // I keep only complete member signatures and only signatures with exactly one member.
+        LEFT JOIN (T_MSig)
+        LOAD N_CLINT AS M_CLINT, N_Chars RESIDENT T_ClassN;
+
+        T_MUniq:
+        NOCONCATENATE
+        LOAD J_Sig, U_Member WHERE Len(U_Member) > 0;
+        LOAD
+            J_Sig,
+            Only(M_Member) AS U_Member
+        RESIDENT T_MSig
+        WHERE M_N = N_Chars
+        GROUP BY J_Sig;
+
+        // I keep only complete context signatures.
+        LEFT JOIN (T_CSig)
+        LOAD N_CLINT AS C_CLINT, N_Chars AS C_NChars RESIDENT T_ClassN;
+
+        IF NOT IsNull(TableNumber('T_MUniq')) THEN
+
+            // I join the unique members onto the context signatures.
+            INNER JOIN (T_CSig)
+            LOAD J_Sig, U_Member RESIDENT T_MUniq;
+
+            DROP TABLE T_MUniq;
+
+            LET vJoined = Alt(NoOfRows('T_CSig'), 0);
+            TRACE >>> $(vSource): matched context signatures $(vJoined);
+
+            IF $(vJoined) > 0 THEN
+                // I add the complete matches to Cfg_Match.
+                CONCATENATE (Cfg_Match)
+                LOAD DISTINCT
+                    C_Ctx & '|' & C_Plant & '|' & C_CLINT AS CF_Key,
+                    C_Ctx                                 AS CF_Ctx,
+                    C_Plant                               AS CF_Plant,
+                    C_CLINT                               AS CF_CLINT,
+                    U_Member                              AS CF_Member,
+                    '$(vSource)'                          AS CF_Source
+                RESIDENT T_CSig
+                WHERE C_N = C_NChars;
+            ENDIF
+
+        ELSE
+            TRACE >>> $(vSource): no unique member signatures;
+        ENDIF
+
+    ENDIF
+
+    // I clean up the temporary tables of this sub.
+    CALL DropIfExists('T_MSig');
+    CALL DropIfExists('T_MUniq');
+    CALL DropIfExists('T_CSig');
+    CALL DropIfExists('T_ClassN');
+    CALL DropIfExists('T_Pairs');
+
+END SUB
+
+// The roots of my chains are the active E materials (Material is already filtered via MARA-MSTAE).
+Roots:
+LOAD DISTINCT
+    %Material_ID AS %Root_ID
+RESIDENT Material;
+
+// I load the BOM headers: usage 3 (universal), alternative 01.
+MAST_Raw:
+LOAD DISTINCT
+    $(vNormMat(MATNR)) AS %Parent_ID,
+    Trim(WERKS)        AS %Plant_ID,
+    STLNR
+FROM [lib://QlikView_Prod_QVDs/10_Common/MAST.qvd]
+(qvd)
+WHERE STLAN = '3'
+  AND STLAL = '01';
+
+// I load the BOM items and keep only the change state that is valid today.
+STPO_All:
+LOAD
+    STLNR,
+    STLKN,
+    STPOZ,
+    LKENZ,
+    $(vDatNum(DATUV))  AS DATUV_Num,
+    Upper(Trim(POSTP)) AS Item_Category,
+    $(vNormMat(IDNRK)) AS %Child_ID,
+    Trim([CLASS])      AS Item_Class,
+    Trim(KLART)        AS Item_Class_Type,
+    MENGE              AS Qty_Per_Parent,
+    MEINS              AS Qty_Unit
+FROM [lib://QlikView_Prod_QVDs/10_Common/STPO.qvd]
+(qvd)
+WHERE STLTY = 'M';
+
+// I keep only the item states that are valid from today or earlier.
+STPO_Valid:
+NOCONCATENATE
+LOAD * RESIDENT STPO_All
+WHERE DATUV_Num <= $(vToday);
+
+DROP TABLE STPO_All;
+
+// Per item I keep the latest valid-from date and the highest item counter, so only one state remains.
+INNER JOIN (STPO_Valid)
+LOAD
+    STLNR,
+    STLKN,
+    Max(DATUV_Num) AS DATUV_Num
+RESIDENT STPO_Valid
+GROUP BY STLNR, STLKN;
+
+INNER JOIN (STPO_Valid)
+LOAD
+    STLNR,
+    STLKN,
+    Max(STPOZ) AS STPOZ
+RESIDENT STPO_Valid
+GROUP BY STLNR, STLKN;
+
+// I keep material items and class items; I drop text items, deleted items
+// and negative quantities (by-/co-products are outputs).
+STPO_Raw:
+NOCONCATENATE
+LOAD
+    STLNR,
+    STLKN,
+    Item_Category,
+    %Child_ID,
+    Item_Class,
+    Item_Class_Type,
+    Qty_Per_Parent,
+    Qty_Unit
+RESIDENT STPO_Valid
+WHERE LKENZ <> 'X'
+  AND Item_Category <> 'T'
+  AND Qty_Per_Parent > 0
+  AND (Len(%Child_ID) > 0 OR Len(Item_Class) > 0);
+
+DROP TABLE STPO_Valid;
+
+// I keep only the items that are assigned to alternative 01 (STAS).
+IF NOT IsNull(FileSize('lib://QlikView_Prod_QVDs/10_Common/STAS.qvd')) THEN
+
+    STAS_All:
+    LOAD
+        STLNR,
+        STLKN,
+        STASZ,
+        LKENZ AS STAS_LKENZ,
+        $(vDatNum(DATUV)) AS STAS_DATUV_Num
+    FROM [lib://QlikView_Prod_QVDs/10_Common/STAS.qvd]
+    (qvd)
+    WHERE STLTY = 'M'
+      AND STLAL = '01';
+
+    // I keep only the assignments that are valid from today or earlier.
+    STAS_Valid:
+    NOCONCATENATE
+    LOAD * RESIDENT STAS_All
+    WHERE STAS_DATUV_Num <= $(vToday);
+
+    DROP TABLE STAS_All;
+
+    // Per item I keep the latest valid-from date and the highest counter, so only one state remains.
+    INNER JOIN (STAS_Valid)
+    LOAD
+        STLNR,
+        STLKN,
+        Max(STAS_DATUV_Num) AS STAS_DATUV_Num
+    RESIDENT STAS_Valid
+    GROUP BY STLNR, STLKN;
+
+    INNER JOIN (STAS_Valid)
+    LOAD
+        STLNR,
+        STLKN,
+        Max(STASZ) AS STASZ
+    RESIDENT STAS_Valid
+    GROUP BY STLNR, STLKN;
+
+    // I keep only the BOM items that are assigned to alternative 01 and not deleted.
+    INNER JOIN (STPO_Raw)
+    LOAD DISTINCT
+        STLNR,
+        STLKN
+    RESIDENT STAS_Valid
+    WHERE STAS_LKENZ <> 'X';
+
+    DROP TABLE STAS_Valid;
+
+ELSE
+    TRACE >>> STAS.qvd not found, items of all alternatives are included;
+ENDIF
+
+// I no longer need the item node number.
+DROP FIELD STLKN FROM STPO_Raw;
+
+// I build the edge list of the material items: parent + plant -> child.
+Edges:
+NOCONCATENATE
+LOAD DISTINCT
+    %Parent_ID,
+    %Plant_ID,
+    STLNR
+RESIDENT MAST_Raw;
+
+INNER JOIN (Edges)
+LOAD
+    STLNR,
+    %Child_ID,
+    Qty_Per_Parent,
+    Qty_Unit,
+    'BOM item' AS Item_Source
+RESIDENT STPO_Raw
+WHERE Len(%Child_ID) > 0;
+
+// I no longer need the BOM number in the edge list.
+DROP FIELD STLNR FROM Edges;
+
+// For configured variants without their own BOM I use the BOM of their configurable material
+// (Config_FMATs.SELF_CLASS, e.g. E3RO -> E3RO.X), but only if that material has a
+// BOM in the same plant and the variant itself has none there.
+IF NOT IsNull(FileSize('$(vCfg)')) THEN
+
+    // I collect all material/plant combinations that have a BOM.
+    Tmp_HasBOM:
+    LOAD DISTINCT %Parent_ID & '|' & %Plant_ID AS Tmp_BOMKey
+    RESIDENT MAST_Raw;
+
+    // I read the configurable material of each variant from the configuration.
+    Tmp_Variant:
+    LOAD DISTINCT
+        $(vNormMat([%Material_ID]))      AS V_Mat,
+        Trim([%Plant_ID])                AS V_Plant,
+        Upper(Trim([SELF_CLASS])) & '.X' AS V_ConfigMat
+    FROM [$(vCfg)] (qvd)
+    WHERE Len(Trim([SELF_CLASS])) > 0;
+
+    // I keep the variants that have no BOM while their configurable material has one.
+    Variant_Edges:
+    NOCONCATENATE
+    LOAD V_Mat, V_Plant, V_ConfigMat
+    RESIDENT Tmp_Variant
+    WHERE Exists(Tmp_BOMKey, V_ConfigMat & '|' & V_Plant)
+      AND NOT Exists(Tmp_BOMKey, V_Mat & '|' & V_Plant)
+      AND V_Mat <> V_ConfigMat;
+
+    DROP TABLES Tmp_Variant, Tmp_HasBOM;
+
+    LET vVariants = Alt(NoOfRows('Variant_Edges'), 0);
+    TRACE >>> Variants linked to their configurable material: $(vVariants);
+
+    // I add these links to the edge list.
+    IF $(vVariants) > 0 THEN
+        CONCATENATE (Edges)
+        LOAD
+            V_Mat       AS %Parent_ID,
+            V_Plant     AS %Plant_ID,
+            V_ConfigMat AS %Child_ID,
+            1           AS Qty_Per_Parent,
+            ''          AS Qty_Unit,
+            'Configurable material (variant without own BOM)' AS Item_Source
+        RESIDENT Variant_Edges;
+    ENDIF
+    CALL DropIfExists('Variant_Edges');
+
+ENDIF
+
+// I collect the class items of the valid BOMs.
+Class_Edges:
+NOCONCATENATE
+LOAD DISTINCT
+    %Parent_ID AS CE_Parent,
+    %Plant_ID  AS CE_Plant,
+    STLNR
+RESIDENT MAST_Raw;
+
+INNER JOIN (Class_Edges)
+LOAD
+    STLNR,
+    Item_Class,
+    Item_Class_Type,
+    Qty_Per_Parent AS CE_Qty,
+    Qty_Unit       AS CE_Unit
+RESIDENT STPO_Raw
+WHERE Len(%Child_ID) = 0
+  AND Len(Item_Class) > 0;
+
+// I no longer need the BOM number and the raw BOM tables.
+DROP FIELD STLNR FROM Class_Edges;
+DROP TABLES MAST_Raw, STPO_Raw;
+
+LET vClassItems = Alt(NoOfRows('Class_Edges'), 0);
+TRACE >>> Class items in valid BOMs: $(vClassItems);
+
+// I look up the internal class number from the class name + type.
+LEFT JOIN (Class_Edges)
+LOAD DISTINCT
+    Trim([CLASS]) AS Item_Class,
+    Trim(KLART)   AS Item_Class_Type,
+    CLINT
+FROM [lib://QlikView_Prod_QVDs/10_Common/KLAH.qvd]
+(qvd);
+
+// I build the class hierarchy, because classes can contain subclasses (KSSK MAFID = 'K').
+KSSK_K:
+LOAD DISTINCT
+    $(vNormMat(CLINT)) AS T_Node,
+    $(vNormMat(OBJEK)) AS T_Child
+FROM [lib://QlikView_Prod_QVDs/10_Common/KSSK.qvd]
+(qvd)
+WHERE MAFID = 'K'
+  AND Len(Trim(LKENZ)) = 0;
+
+// I start the class tree with each class used in a BOM.
+Class_Tree:
+LOAD DISTINCT
+    CLINT              AS T_Top,
+    $(vNormMat(CLINT)) AS T_Node
+RESIDENT Class_Edges
+WHERE Len(CLINT) > 0;
+
+// I walk down the subclass levels, up to vMaxClassDepth levels deep.
+Tmp_Tree_Frontier:
+NOCONCATENATE
+LOAD T_Top, T_Node RESIDENT Class_Tree;
+
+FOR vDepth = 1 TO $(vMaxClassDepth)
+
+    IF Alt(NoOfRows('KSSK_K'), 0) = 0 THEN
+        EXIT FOR;
+    ENDIF
+
+    INNER JOIN (Tmp_Tree_Frontier)
+    LOAD T_Node, T_Child RESIDENT KSSK_K;
+
+    IF Alt(NoOfRows('Tmp_Tree_Frontier'), 0) = 0 THEN
+        EXIT FOR;
+    ENDIF
+
+    Tmp_Tree_Next:
+    NOCONCATENATE
+    LOAD DISTINCT
+        T_Top,
+        T_Child AS T_Node
+    RESIDENT Tmp_Tree_Frontier;
+
+    DROP TABLE Tmp_Tree_Frontier;
+
+    CONCATENATE (Class_Tree)
+    LOAD T_Top, T_Node RESIDENT Tmp_Tree_Next;
+
+    RENAME TABLE Tmp_Tree_Next TO Tmp_Tree_Frontier;
+
+NEXT vDepth
+
+CALL DropIfExists('Tmp_Tree_Frontier');
+CALL DropIfExists('KSSK_K');
+
+// I collect the materials assigned to the class or to any of its subclasses.
+Class_Members:
+LOAD DISTINCT
+    $(vNormMat(CLINT)) AS T_Node,
+    $(vNormMat(OBJEK)) AS CM_Member
+FROM [lib://QlikView_Prod_QVDs/10_Common/KSSK.qvd]
+(qvd)
+WHERE MAFID = 'O'
+  AND Len(Trim(LKENZ)) = 0
+  AND Exists(T_Node, $(vNormMat(CLINT)));
+
+// I assign the members of the subclasses to their top class.
+INNER JOIN (Class_Members)
+LOAD DISTINCT
+    T_Node,
+    T_Top AS CLINT
+RESIDENT Class_Tree;
+
+DROP FIELD T_Node FROM Class_Members;
+DROP TABLE Class_Tree;
+
+// I count the candidate members per class.
+LEFT JOIN (Class_Edges)
+LOAD
+    CLINT,
+    Count(DISTINCT CM_Member) AS CM_Count
+RESIDENT Class_Members
+GROUP BY CLINT;
+
+// I write a review file with the candidates per class.
+Tmp_Class_Names:
+LOAD DISTINCT CLINT, Item_Class RESIDENT Class_Edges;
+
+Class_Members_Review:
+NOCONCATENATE
+LOAD DISTINCT CLINT, CM_Member RESIDENT Class_Members;
+
+LEFT JOIN (Class_Members_Review)
+LOAD CLINT, Item_Class RESIDENT Tmp_Class_Names;
+
+STORE Class_Members_Review INTO [$(vOut)/Class_Members.csv] (txt);
+DROP TABLES Class_Members_Review, Tmp_Class_Names;
+
+// I keep the keys of the class items that I resolve before the explosion.
+Tmp_ResolvedKeys:
+LOAD * INLINE [
+Tmp_ResolvedKey
+#none#
+];
+
+// A) I resolve the single-member classes.
+Tmp_Single:
+NOCONCATENATE
+LOAD CE_Parent, CE_Plant, CLINT, CE_Qty, CE_Unit
+RESIDENT Class_Edges
+WHERE CM_Count = 1;
+
+IF Alt(NoOfRows('Tmp_Single'), 0) > 0 THEN
+
+    // I attach the only member of each class.
+    INNER JOIN (Tmp_Single)
+    LOAD DISTINCT CLINT, CM_Member RESIDENT Class_Members;
+
+    // I add the single member as a normal edge.
+    CONCATENATE (Edges)
+    LOAD DISTINCT
+        CE_Parent  AS %Parent_ID,
+        CE_Plant   AS %Plant_ID,
+        CM_Member  AS %Child_ID,
+        CE_Qty     AS Qty_Per_Parent,
+        CE_Unit    AS Qty_Unit,
+        'Class item (single member)' AS Item_Source
+    RESIDENT Tmp_Single;
+
+    // I mark these class items as resolved.
+    CONCATENATE (Tmp_ResolvedKeys)
+    LOAD DISTINCT CE_Parent & '|' & CE_Plant & '|' & CLINT AS Tmp_ResolvedKey
+    RESIDENT Tmp_Single;
+
+    LET vSingle = NoOfRows('Tmp_Single');
+    TRACE >>> Class items resolved (single member): $(vSingle);
+
+ENDIF
+CALL DropIfExists('Tmp_Single');
+
+// A2) I look up the Z-table ZZVC_E3_GR_GRAMM (paper production):
+// plant + grade + thickness code of the parent -> GRP / GR_RC / GR_WA
+// -> the class member with that characteristic value (it must be unique).
+IF NOT IsNull(FileSize('$(vZZVC)')) THEN
+
+    // I get the grade per material (characteristic GRADE, ATINN 1243).
+    Map_Grade:
+    MAPPING LOAD
+        $(vNormMat(OBJEK)),
+        Upper(Trim(ATWRT))
+    FROM [$(vC001)] (qvd)
+    WHERE Num#(Trim(ATINN)) = 1243;
+
+    // I bring the Z-table into long format: one row per key and class.
+    ZZ_Lookup_All:
+    LOAD
+        Trim(WERKS) & '|' & Upper(Trim(GRI)) & '|' & Num(Num#(Trim(GRM_G_PER_M2)), '0') & '|E3PLP_KG' AS ZZ_Key,
+        Upper(Trim(GRP)) AS ZZ_Val
+    FROM [$(vZZVC)] (qvd)
+    WHERE Len(Trim(GRP)) > 0 AND Upper(Trim(GRP)) <> 'NS';
+
+    CONCATENATE (ZZ_Lookup_All)
+    LOAD
+        Trim(WERKS) & '|' & Upper(Trim(GRI)) & '|' & Num(Num#(Trim(GRM_G_PER_M2)), '0') & '|E0RC_KG' AS ZZ_Key,
+        Upper(Trim(GR_RC)) AS ZZ_Val
+    FROM [$(vZZVC)] (qvd)
+    WHERE Len(Trim(GR_RC)) > 0 AND Upper(Trim(GR_RC)) <> 'NS';
+
+    CONCATENATE (ZZ_Lookup_All)
+    LOAD
+        Trim(WERKS) & '|' & Upper(Trim(GRI)) & '|' & Num(Num#(Trim(GRM_G_PER_M2)), '0') & '|E0WA_KG' AS ZZ_Key,
+        Upper(Trim(GR_WA)) AS ZZ_Val
+    FROM [$(vZZVC)] (qvd)
+    WHERE Len(Trim(GR_WA)) > 0 AND Upper(Trim(GR_WA)) <> 'NS';
+
+    // I keep only the keys with exactly one value.
+    ZZ_Lookup:
+    NOCONCATENATE
+    LOAD ZZ_Key, ZZ_Val WHERE Len(ZZ_Val) > 0;
+    LOAD ZZ_Key, Only(ZZ_Val) AS ZZ_Val
+    RESIDENT ZZ_Lookup_All
+    GROUP BY ZZ_Key;
+
+    DROP TABLE ZZ_Lookup_All;
+
+    // I collect the class members per value and keep only values that point to exactly one member.
+    ZZ_Members_All:
+    LOAD DISTINCT
+        Trim(CLASS)        AS ZM_Class,
+        Upper(Trim(ATWRT)) AS ZM_Val,
+        $(vNormMat(OBJEK)) AS ZM_Member
+    FROM [$(vC200)] (qvd)
+    WHERE Match(Trim(CLASS), 'E3PLP_KG', 'E0RC_KG', 'E0WA_KG')
+      AND Len(Trim(ATWRT)) > 0;
+
+    ZZ_Members:
+    NOCONCATENATE
+    LOAD ZM_Class & '|' & ZM_Val AS ZM_Key, ZM_Member WHERE Len(ZM_Member) > 0;
+    LOAD ZM_Class, ZM_Val, Only(ZM_Member) AS ZM_Member
+    RESIDENT ZZ_Members_All
+    GROUP BY ZM_Class, ZM_Val;
+
+    DROP TABLE ZZ_Members_All;
+
+    // I take the open class items of these classes, together with their lookup key.
+    ZZ_Items_Tmp:
+    NOCONCATENATE
+    LOAD
+        CE_Parent  AS ZI_Parent,
+        CE_Plant   AS ZI_Plant,
+        CLINT      AS ZI_CLINT,
+        Item_Class AS ZI_Class,
+        CE_Qty     AS ZI_Qty,
+        CE_Unit    AS ZI_Unit,
+        CE_Plant & '|' & ApplyMap('Map_Grade', CE_Parent, Upper(Mid(CE_Parent, 3, 5))) & '|'
+            & Num(Num#(Left(SubField(CE_Parent, '.', 2), 4)), '0') & '|' & Item_Class AS ZZ_Key
+    RESIDENT Class_Edges
+    WHERE Match(Item_Class, 'E3PLP_KG', 'E0RC_KG', 'E0WA_KG')
+      AND NOT Exists(Tmp_ResolvedKey, CE_Parent & '|' & CE_Plant & '|' & CLINT);
+
+    LEFT JOIN (ZZ_Items_Tmp)
+    LOAD ZZ_Key, ZZ_Val RESIDENT ZZ_Lookup;
+
+    ZZ_Items:
+    NOCONCATENATE
+    LOAD *, ZI_Class & '|' & ZZ_Val AS ZM_Key
+    RESIDENT ZZ_Items_Tmp;
+
+    DROP TABLE ZZ_Items_Tmp;
+
+    LEFT JOIN (ZZ_Items)
+    LOAD ZM_Key, ZM_Member RESIDENT ZZ_Members;
+
+    // I keep ZZ_Lookup and ZZ_Members for the configuration step (CF).
+
+    // I write a review file: key, value found, member found.
+    STORE ZZ_Items INTO [$(vOut)/Class_Item_ZTable.csv] (txt);
+
+    LET vZZAll = Alt(NoOfRows('ZZ_Items'), 0);
+    TRACE >>> Z-table: class items checked: $(vZZAll);
+
+    Tmp_ZZ_Hit:
+    NOCONCATENATE
+    LOAD ZI_Parent, ZI_Plant, ZI_CLINT, ZI_Qty, ZI_Unit, ZM_Member
+    RESIDENT ZZ_Items
+    WHERE Len(ZM_Member) > 0;
+
+    DROP TABLE ZZ_Items;
+
+    IF Alt(NoOfRows('Tmp_ZZ_Hit'), 0) > 0 THEN
+        CONCATENATE (Edges)
+        LOAD DISTINCT
+            ZI_Parent  AS %Parent_ID,
+            ZI_Plant   AS %Plant_ID,
+            ZM_Member  AS %Child_ID,
+            ZI_Qty     AS Qty_Per_Parent,
+            ZI_Unit    AS Qty_Unit,
+            'Class item (Z-table lookup)' AS Item_Source
+        RESIDENT Tmp_ZZ_Hit;
+
+        CONCATENATE (Tmp_ResolvedKeys)
+        LOAD DISTINCT ZI_Parent & '|' & ZI_Plant & '|' & ZI_CLINT AS Tmp_ResolvedKey
+        RESIDENT Tmp_ZZ_Hit;
+
+        LET vZZHit = NoOfRows('Tmp_ZZ_Hit');
+        TRACE >>> Class items resolved (Z-table lookup): $(vZZHit);
+    ENDIF
+    CALL DropIfExists('Tmp_ZZ_Hit');
+
+ELSE
+    TRACE >>> ZZVC_E3_GR_GRAMM.qvd not found, Z-table lookup skipped;
+ENDIF
+
+// B) I match characteristic signatures for the multi-member classes.
+// My contexts are the direct parents of class items plus all roots.
+// I select a member when its values on the context's characteristics
+// (within the class) are identical, and only if exactly one member matches.
+IF NOT IsNull(FileSize('$(vC200)')) THEN
+
+    Tmp_Multi_CLINT:
+    LOAD DISTINCT CLINT AS S_CLINT
+    RESIDENT Class_Edges
+    WHERE CM_Count > 1;
+
+    MC:
+    LOAD DISTINCT
+        CLINT     AS S_CLINT,
+        CM_Member AS S_Member
+    RESIDENT Class_Members
+    WHERE Exists(S_CLINT, CLINT);
+
+    Tmp_Member:
+    LOAD DISTINCT S_Member AS Tmp_Member RESIDENT MC;
+
+    // I load the member values (all class type 200 values of the member).
+    MV:
+    LOAD DISTINCT
+        $(vNormMat(OBJEK)) AS S_Member,
+        Text(Trim(ATINN))  AS S_ATINN,
+        $(vCharVal)        AS S_Val
+    FROM [$(vC200)]
+    (qvd)
+    WHERE Exists(Tmp_Member, $(vNormMat(OBJEK)));
+
+    INNER JOIN (MV)
+    LOAD S_Member, S_CLINT RESIDENT MC;
+
+    Class_Chars:
+    LOAD DISTINCT S_CLINT, S_ATINN RESIDENT MV;
+
+    DROP TABLES MC, Tmp_Member, Tmp_Multi_CLINT;
+
+    // I build the contexts.
+    Tmp_Ctx:
+    LOAD DISTINCT CE_Parent AS Tmp_Ctx
+    RESIDENT Class_Edges
+    WHERE CM_Count > 1;
+
+    CONCATENATE (Tmp_Ctx)
+    LOAD DISTINCT Trim(%Root_ID) AS Tmp_Ctx
+    RESIDENT Roots;
+
+    PV:
+    LOAD DISTINCT
+        $(vNormMat(OBJEK)) AS S_Ctx,
+        Text(Trim(ATINN))  AS S_ATINN,
+        $(vCharVal)        AS S_Val
+    FROM [$(vC001)]
+    (qvd)
+    WHERE Exists(Tmp_Ctx, $(vNormMat(OBJEK)));
+
+    CONCATENATE (PV)
+    LOAD DISTINCT
+        $(vNormMat(OBJEK)) AS S_Ctx,
+        Text(Trim(ATINN))  AS S_ATINN,
+        $(vCharVal)        AS S_Val
+    FROM [$(vC200)]
+    (qvd)
+    WHERE Exists(Tmp_Ctx, $(vNormMat(OBJEK)));
+
+    DROP TABLE Tmp_Ctx;
+
+    // I get the context values on the characteristics of each class.
+    Ctx_Base:
+    NOCONCATENATE
+    LOAD S_Ctx, S_ATINN, S_Val RESIDENT PV;
+
+    INNER JOIN (Ctx_Base)
+    LOAD S_CLINT, S_ATINN RESIDENT Class_Chars;
+
+    DROP TABLE PV;
+
+    // I keep the grade / thickness of the context on the class characteristics (for P).
+    Map_ATBEZ_GT:
+    MAPPING LOAD DISTINCT
+        Text(Trim(ATINN)),
+        If(WildMatch(PurgeChar(Upper(Trim(ATBEZ)), '[]()'), 'GRADE', 'GRADE BOARD', 'GR_BS*', 'GR_PS*'), 'G',
+          If(WildMatch(PurgeChar(Upper(Trim(ATBEZ)), '[]()'), 'THICKNESS MM', 'TH_BS* MM', 'TH_PS* MM', 'TH MM'), 'T'))
+    FROM [$(vC200)] (qvd)
+    WHERE WildMatch(PurgeChar(Upper(Trim(ATBEZ)), '[]()'), 'GRADE', 'GRADE BOARD', 'GR_BS*', 'GR_PS*',
+                    'THICKNESS MM', 'TH_BS* MM', 'TH_PS* MM', 'TH MM');
+
+    Ctx_GT_Class:
+    LOAD
+        S_Ctx                                    AS GC_Ctx,
+        S_CLINT                                  AS GC_CLINT,
+        ApplyMap('Map_ATBEZ_GT', S_ATINN, '')    AS GC_Role,
+        S_Val                                    AS GC_Val
+    RESIDENT Ctx_Base
+    WHERE Len(ApplyMap('Map_ATBEZ_GT', S_ATINN, '')) > 0;
+
+    LET vGC = Alt(NoOfRows('Ctx_GT_Class'), 0);
+    TRACE >>> Grade / thickness values of contexts on class characteristics: $(vGC);
+
+    // I build one signature per context and class.
+    Ctx_Sig:
+    LOAD
+        S_Ctx,
+        S_CLINT,
+        Concat(DISTINCT S_ATINN, ',', Num#(S_ATINN))               AS S_CharSet,
+        Concat(DISTINCT S_ATINN & '=' & S_Val, '|', Num#(S_ATINN)) AS S_Sig
+    RESIDENT Ctx_Base
+    GROUP BY S_Ctx, S_CLINT;
+
+    DROP TABLE Ctx_Base;
+
+    // I list the characteristic sets used by the contexts, one row per characteristic.
+    CharSet_Rows:
+    LOAD DISTINCT
+        S_CLINT,
+        S_CharSet,
+        SubField(S_CharSet, ',') AS S_ATINN
+    RESIDENT Ctx_Sig;
+
+    INNER JOIN (CharSet_Rows)
+    LOAD S_CLINT, S_ATINN, S_Member, S_Val RESIDENT MV;
+
+    // I build one signature per member and characteristic set.
+    Member_Sig:
+    LOAD
+        S_CLINT,
+        S_CharSet,
+        S_Member,
+        Concat(DISTINCT S_ATINN & '=' & S_Val, '|', Num#(S_ATINN)) AS S_Sig,
+        Count(DISTINCT S_ATINN)                                    AS S_NChars,
+        SubStringCount(S_CharSet, ',') + 1                         AS S_NSet
+    RESIDENT CharSet_Rows
+    GROUP BY S_CLINT, S_CharSet, S_Member;
+
+    DROP TABLES CharSet_Rows, MV, Class_Chars;
+
+    // I match on the same class, the same characteristic set and identical values.
+    Sig_Match:
+    NOCONCATENATE
+    LOAD S_Ctx, S_CLINT, S_CharSet, S_Sig RESIDENT Ctx_Sig;
+
+    INNER JOIN (Sig_Match)
+    LOAD S_CLINT, S_CharSet, S_Sig, S_Member
+    RESIDENT Member_Sig
+    WHERE S_NChars = S_NSet;
+
+    DROP TABLE Member_Sig;
+
+    // I write review files (all matches, including the ambiguous ones).
+    LEFT JOIN (Ctx_Sig)
+    LOAD S_Ctx, S_CLINT, Count(DISTINCT S_Member) AS S_Matches
+    RESIDENT Sig_Match
+    GROUP BY S_Ctx, S_CLINT;
+
+    STORE Ctx_Sig   INTO [$(vOut)/Class_Item_Signatures.csv] (txt);
+    STORE Sig_Match INTO [$(vOut)/Class_Item_Matches.csv] (txt);
+
+    // I keep only the unambiguous matches.
+    INNER JOIN (Sig_Match)
+    LOAD S_Ctx, S_CLINT
+    RESIDENT Ctx_Sig
+    WHERE S_Matches = 1;
+
+    DROP TABLE Ctx_Sig;
+
+    // B1) I turn matches on the direct parent into generic edges (I skip items already resolved).
+    Tmp_Matched:
+    NOCONCATENATE
+    LOAD CE_Parent, CE_Plant, CLINT, CE_Qty, CE_Unit
+    RESIDENT Class_Edges
+    WHERE CM_Count > 1
+      AND NOT Exists(Tmp_ResolvedKey, CE_Parent & '|' & CE_Plant & '|' & CLINT);
+
+    INNER JOIN (Tmp_Matched)
+    LOAD
+        S_Ctx    AS CE_Parent,
+        S_CLINT  AS CLINT,
+        S_Member AS CM_Member
+    RESIDENT Sig_Match;
+
+    IF Alt(NoOfRows('Tmp_Matched'), 0) > 0 THEN
+        CONCATENATE (Edges)
+        LOAD DISTINCT
+            CE_Parent  AS %Parent_ID,
+            CE_Plant   AS %Plant_ID,
+            CM_Member  AS %Child_ID,
+            CE_Qty     AS Qty_Per_Parent,
+            CE_Unit    AS Qty_Unit,
+            'Class item (parent characteristic match)' AS Item_Source
+        RESIDENT Tmp_Matched;
+
+        CONCATENATE (Tmp_ResolvedKeys)
+        LOAD DISTINCT CE_Parent & '|' & CE_Plant & '|' & CLINT AS Tmp_ResolvedKey
+        RESIDENT Tmp_Matched;
+
+        LET vMatched = NoOfRows('Tmp_Matched');
+        TRACE >>> Class items resolved (parent characteristic match): $(vMatched);
+    ENDIF
+    CALL DropIfExists('Tmp_Matched');
+
+    // B2) I keep the matches on the root for use inside the explosion.
+    Root_Match:
+    LOAD
+        S_Ctx    AS %Root_ID,
+        S_CLINT  AS O_CLINT,
+        S_Member AS R_Member
+    RESIDENT Sig_Match
+    WHERE Exists(%Root_ID, S_Ctx);
+
+    LET vRootMatch = Alt(NoOfRows('Root_Match'), 0);
+    TRACE >>> Root/class combinations with a unique match: $(vRootMatch);
+
+    DROP TABLE Sig_Match;
+
+ELSE
+    TRACE >>> Material_Classification_200 not found, characteristic match skipped;
+ENDIF
+
+// If there was nothing to match, I create a placeholder Root_Match so the explosion still works.
+IF IsNull(TableNumber('Root_Match')) THEN
+    Root_Match:
+    LOAD * INLINE [
+    %Root_ID, O_CLINT, R_Member
+    #none#, #none#, #none#
+    ];
+ENDIF
+
+// I keep the class items that are still open: I resolve them in the explosion, otherwise I use a placeholder.
+Class_Open:
+NOCONCATENATE
+LOAD
+    CE_Parent  AS %Parent_ID,
+    CE_Plant   AS %Plant_ID,
+    CLINT      AS O_CLINT,
+    Item_Class AS O_Class,
+    CE_Qty     AS Qty_Per_Parent,
+    CE_Unit    AS Qty_Unit
+RESIDENT Class_Edges
+WHERE NOT Exists(Tmp_ResolvedKey, CE_Parent & '|' & CE_Plant & '|' & CLINT);
+
+LET vOpen = Alt(NoOfRows('Class_Open'), 0);
+TRACE >>> Class items open before explosion: $(vOpen);
+
+// K) I replace BOMs with class items by the standard cost estimate (V5.0).
+// I use the items of the latest released cost estimate (CKIS, material items,
+// quantity > 0, per costing lot size) instead of the BOM items and
+// class items of that material in that plant.
+IF NOT IsNull(FileSize('$(vCost)')) THEN
+
+    Cost_Items:
+    LOAD
+        $(vNormMat(K_Mat))                                   AS K_Parent,
+        K_Plant,
+        $(vNormMat(K_Comp))                                  AS K_Child,
+        If(K_Lot > 0, K_Qty / K_Lot, K_Qty)                  AS K_QtyPer,
+        K_Unit
+    FROM [$(vCost)] (qvd)
+    WHERE K_Qty > 0
+      AND Len(Trim(K_Comp)) > 0;
+
+    // I find the material/plant combinations with class items that have a cost estimate.
+    Tmp_KClass:
+    LOAD DISTINCT CE_Parent & '|' & CE_Plant AS K_ClassKey RESIDENT Class_Edges;
+
+    Tmp_KUse:
+    LOAD DISTINCT K_Parent & '|' & K_Plant AS K_UseKey
+    RESIDENT Cost_Items
+    WHERE Exists(K_ClassKey, K_Parent & '|' & K_Plant)
+      AND K_Parent <> K_Child;
+
+    DROP TABLE Tmp_KClass;
+
+    LET vKUse = Alt(NoOfRows('Tmp_KUse'), 0);
+    TRACE >>> Cost estimate: material/plant combinations with class items replaced $(vKUse);
+
+    IF $(vKUse) > 0 THEN
+
+        // I keep the BOM edges for the pulp shortcut: cost estimates skip the
+        // pulp mixture (phantom), so I find the members' pulp mixture in the BOM.
+        Edges_BOM:
+        NOCONCATENATE
+        LOAD * RESIDENT Edges;
+
+        SET vPEdges = Edges_BOM;
+
+        Tmp_KCO:
+        NOCONCATENATE
+        LOAD * RESIDENT Class_Open
+        WHERE NOT Exists(K_UseKey, %Parent_ID & '|' & %Plant_ID);
+
+        DROP TABLE Class_Open;
+        RENAME TABLE Tmp_KCO TO Class_Open;
+
+        Tmp_KE:
+        NOCONCATENATE
+        LOAD * RESIDENT Edges
+        WHERE NOT Exists(K_UseKey, %Parent_ID & '|' & %Plant_ID);
+
+        DROP TABLE Edges;
+        RENAME TABLE Tmp_KE TO Edges;
+
+        CONCATENATE (Edges)
+        LOAD DISTINCT
+            K_Parent                AS %Parent_ID,
+            K_Plant                 AS %Plant_ID,
+            K_Child                 AS %Child_ID,
+            K_QtyPer                AS Qty_Per_Parent,
+            K_Unit                  AS Qty_Unit,
+            'Cost estimate item'    AS Item_Source
+        RESIDENT Cost_Items
+        WHERE Exists(K_UseKey, K_Parent & '|' & K_Plant)
+          AND K_Parent <> K_Child;
+
+        LET vOpen = Alt(NoOfRows('Class_Open'), 0);
+        TRACE >>> Class items open after cost estimate: $(vOpen);
+
+    ENDIF
+
+    DROP TABLES Cost_Items, Tmp_KUse;
+
+ELSE
+    TRACE >>> Cost_Items.qvd not found, cost estimate step skipped;
+ENDIF
+
+// CF) I use the configuration of the context material (Config_FMATs).
+// CF1: I use the Z-table with grade + thickness from the configuration (paper).
+// CF2: I match the configuration values against the class members on all mapped characteristics.
+// CF3: I do the same with grade + thickness only.
+// My contexts are the parents of open class items and all roots. I use the results in the explosion.
+Cfg_Match:
+LOAD * INLINE [
+CF_Key, CF_Ctx, CF_Plant, CF_CLINT, CF_Member, CF_Source
+#none#, #none#, #none#, #none#, #none#, #none#
+];
+
+IF NOT IsNull(FileSize('$(vCfg)')) THEN
+
+    Map_ClassCLINT:
+    MAPPING LOAD DISTINCT O_Class, O_CLINT RESIDENT Class_Open;
+
+    Tmp_CfgCtx:
+    LOAD DISTINCT %Parent_ID AS Tmp_CfgCtx RESIDENT Class_Open;
+
+    CONCATENATE (Tmp_CfgCtx)
+    LOAD DISTINCT $(vNormMat(%Root_ID)) AS Tmp_CfgCtx RESIDENT Roots;
+
+    Cfg_Wide:
+    LOAD
+        $(vNormMat([%Material_ID])) AS Cfg_Ctx,
+        Trim([%Plant_ID])           AS Cfg_Plant,
+        Upper(Trim([Grade]))        AS Cfg_Grade,
+        $(vNumVal([TH (mm)]))       AS Cfg_TH_mm_Num,
+        $(vNumTxt([TH (mm)]))       AS Cfg_TH_mm,
+        $(vNumTxt([TH (in)]))       AS Cfg_TH_in,
+        $(vNumTxt([L (mm)]))        AS Cfg_L_mm,
+        $(vNumTxt([W (mm)]))        AS Cfg_W_mm,
+        $(vNumTxt([W (in)]))        AS Cfg_W_in,
+        $(vNumTxt([DO (MM)]))       AS Cfg_DO_mm,
+        $(vNumTxt([DO (IN)]))       AS Cfg_DO_in,
+        Upper(Trim([CORE]))         AS Cfg_Core
+    FROM [$(vCfg)] (qvd)
+    WHERE Exists(Tmp_CfgCtx, $(vNormMat([%Material_ID])));
+
+    DROP TABLE Tmp_CfgCtx;
+
+    LET vCfgRows = Alt(NoOfRows('Cfg_Wide'), 0);
+    TRACE >>> Configuration rows for contexts: $(vCfgRows);
+
+    // CF1) I use the Z-table with the grade + thickness code (thickness mm x 1000) from the configuration.
+    IF NOT IsNull(TableNumber('ZZ_Lookup')) AND NOT IsNull(TableNumber('ZZ_Members')) THEN
+
+        Tmp_CfgZZ:
+        NOCONCATENATE
+        LOAD
+            Cfg_Ctx       AS Z_Ctx,
+            Cfg_Plant     AS Z_Plant,
+            Cfg_Grade     AS Z_Grade,
+            Cfg_TH_mm_Num AS Z_TH
+        RESIDENT Cfg_Wide
+        WHERE Len(Cfg_Grade) > 0
+          AND IsNum(Cfg_TH_mm_Num);
+
+        JOIN (Tmp_CfgZZ)
+        LOAD * INLINE [
+        Z_Class
+        E3PLP_KG
+        E0RC_KG
+        E0WA_KG
+        ];
+
+        Tmp_CfgZZ2:
+        NOCONCATENATE
+        LOAD
+            Z_Ctx,
+            Z_Plant,
+            Z_Class,
+            ApplyMap('Map_ClassCLINT', Z_Class, Null()) AS Z_CLINT,
+            Z_Plant & '|' & Z_Grade & '|' & Num(Round(Z_TH * 1000), '0') & '|' & Z_Class AS ZZ_Key
+        RESIDENT Tmp_CfgZZ;
+
+        DROP TABLE Tmp_CfgZZ;
+
+        LEFT JOIN (Tmp_CfgZZ2)
+        LOAD ZZ_Key, ZZ_Val RESIDENT ZZ_Lookup;
+
+        Tmp_CfgZZ3:
+        NOCONCATENATE
+        LOAD *, Z_Class & '|' & ZZ_Val AS ZM_Key
+        RESIDENT Tmp_CfgZZ2;
+
+        DROP TABLE Tmp_CfgZZ2;
+
+        LEFT JOIN (Tmp_CfgZZ3)
+        LOAD ZM_Key, ZM_Member RESIDENT ZZ_Members;
+
+        CONCATENATE (Cfg_Match)
+        LOAD DISTINCT
+            Z_Ctx & '|' & Z_Plant & '|' & Z_CLINT AS CF_Key,
+            Z_Ctx                                 AS CF_Ctx,
+            Z_Plant                               AS CF_Plant,
+            Z_CLINT                               AS CF_CLINT,
+            ZM_Member                             AS CF_Member,
+            'Z-table via configuration'           AS CF_Source
+        RESIDENT Tmp_CfgZZ3
+        WHERE Len(ZM_Member) > 0
+          AND Len(Z_CLINT) > 0;
+
+        DROP TABLE Tmp_CfgZZ3;
+
+    ENDIF
+
+    // I keep grade + thickness of the configuration for the pulp shortcut (P).
+    Ctx_GT_Cfg:
+    LOAD DISTINCT
+        Cfg_Ctx       AS G_Ctx,
+        Cfg_Grade     AS G_Grade,
+        Cfg_TH_mm_Num AS G_TH
+    RESIDENT Cfg_Wide
+    WHERE Len(Cfg_Grade) > 0;
+
+    // CF0) I use the board variant tables E1B_GRADE_THICKN / E1B_GRADE_THICKN9 (CU60):
+    // grade + thickness (+ board machine) of the configuration -> GRP / grade recycling
+    // -> member of E1PLP_KG (GRP, ATINN 974) / E0RC_KG (ATINN 1228), which must be unique.
+    IF NOT IsNull(FileSize('$(vBoardVT)')) THEN
+
+        // I give the variant table values their role, based on the characteristic name
+        // (E1B_U_GRI grade, E1B_U_TH_MM thickness, E1B_U_BM board machine, E1B_U_GRP, E0_U_GR_RC)
+        BV_Raw:
+        LOAD
+            Trim(VTNAM) & '|' & Trim(SLNID)   AS BV_LineKey,
+            Trim(VTNAM)                       AS BV_Table,
+            Num(Num#(Trim(ATINN)))            AS BV_ATINN,
+            Upper(Trim(ATNAM))                AS BV_ATNAM,
+            Upper(Trim(ATBEZ))                AS BV_ATBEZ,
+            VT_Type                           AS BV_Type,
+            Upper(Trim(VT_ValC))              AS BV_ValC,
+            VT_From                           AS BV_From,
+            VT_To                             AS BV_To,
+            If(Num#(Trim(ATINN)) = 974 OR Upper(Trim(ATNAM)) = 'E1B_U_GRP', 'GRP',
+              If(WildMatch(Upper(ATNAM), '*WERKS*', '*_PLANT*'), 'PLANT',
+                If(Upper(Trim(ATNAM)) = 'E0_U_GR_RC', 'RC',
+                  If(Upper(Trim(ATNAM)) = 'E1B_U_BM', 'BM',
+                    If(Upper(Trim(ATNAM)) = 'E1B_U_GRI', 'GRADE',
+                      If(Upper(Trim(ATNAM)) = 'E1B_U_TH_MM', 'TH'))))))
+                                              AS BV_Role
+        FROM [$(vBoardVT)] (qvd);
+
+        // I write an overview of the characteristics (I check BV_Role if something does not match).
+        BV_Chars:
+        LOAD
+            BV_Table, BV_ATINN, BV_ATNAM, BV_ATBEZ, BV_Type, BV_Role,
+            Count(DISTINCT BV_LineKey) AS BV_Lines,
+            MinString(BV_ValC)         AS BV_MinValC,
+            MaxString(BV_ValC)         AS BV_MaxValC,
+            Min(BV_From)               AS BV_MinFrom,
+            Max(BV_To)                 AS BV_MaxTo
+        RESIDENT BV_Raw
+        GROUP BY BV_Table, BV_ATINN, BV_ATNAM, BV_ATBEZ, BV_Type, BV_Role;
+
+        STORE BV_Chars INTO [$(vOut)/Board_VarTab_Chars.csv] (txt);
+        DROP TABLE BV_Chars;
+
+        // I fix the thickness unit, because SAP may store mm as metres.
+        Tmp_BVMax:
+        LOAD Max(BV_To) AS Tmp_BVMaxTH RESIDENT BV_Raw WHERE BV_Role = 'TH';
+        LET vBVMaxTH   = Alt(Peek('Tmp_BVMaxTH', 0, 'Tmp_BVMax'), 0);
+        DROP TABLE Tmp_BVMax;
+        LET vBVTHScale = If($(vBVMaxTH) > 0 AND $(vBVMaxTH) < 0.05, 1000, 1);
+        TRACE >>> Board variant tables: max thickness $(vBVMaxTH), scale $(vBVTHScale);
+
+        // I map the board machine (value of E1B_U_BM, e.g. 05, 01, 09) to a plant.
+        // I fill this in when I know it, e.g. a row: 05, 5210. Machines that are not listed apply to all plants.
+        Map_BMPlant:
+        MAPPING LOAD * INLINE [
+        BM, Plant
+        #none#, #none#
+        ];
+
+        // I build one row per line: grade, thickness range, plant.
+        BV_Lines:
+        LOAD DISTINCT
+            BV_LineKey,
+            BV_Table,
+            If(Len(BV_ValC) > 0, BV_ValC, Text(Num(BV_From, '0.######'))) AS BV_Grade
+        RESIDENT BV_Raw
+        WHERE BV_Role = 'GRADE';
+
+        LEFT JOIN (BV_Lines)
+        LOAD DISTINCT
+            BV_LineKey,
+            BV_From * $(vBVTHScale)                                           AS BV_THFrom,
+            If(BV_To >= BV_From, BV_To, BV_From) * $(vBVTHScale)              AS BV_THTo
+        RESIDENT BV_Raw
+        WHERE BV_Role = 'TH' AND BV_Type = 'N' AND IsNum(BV_From);
+
+        LEFT JOIN (BV_Lines)
+        LOAD DISTINCT
+            BV_LineKey,
+            ApplyMap('Map_BMPlant', BV_ValC, '*') AS BV_LinePlant
+        RESIDENT BV_Raw
+        WHERE BV_Role = 'BM' AND Len(BV_ValC) > 0;
+
+        // I take the plant column of the variant table (if it has one).
+        LEFT JOIN (BV_Lines)
+        LOAD DISTINCT
+            BV_LineKey,
+            If(Len(BV_ValC) > 0, BV_ValC, Text(Num(BV_From, '0'))) AS BV_LineWerks
+        RESIDENT BV_Raw
+        WHERE BV_Role = 'PLANT';
+
+        // I get the results per line: GRP -> E1PLP_KG, grade recycling -> E0RC_KG.
+        BV_Out:
+        LOAD DISTINCT
+            BV_LineKey,
+            If(BV_Role = 'GRP', 'E1PLP_KG', 'E0RC_KG') AS BV_Class,
+            BV_ValC                                    AS BV_Val,
+            If(BV_Role = 'GRP', 'E1PLP_KG', 'E0RC_KG') & '|' & BV_ValC AS BVM_Key
+        RESIDENT BV_Raw
+        WHERE Match(BV_Role, 'GRP', 'RC')
+          AND Len(BV_ValC) > 0
+          AND BV_ValC <> 'NS';
+
+        DROP TABLE BV_Raw;
+
+        LET vBVLines = Alt(NoOfRows('BV_Lines'), 0);
+        LET vBVOut   = Alt(NoOfRows('BV_Out'), 0);
+        TRACE >>> Board variant tables: $(vBVLines) grade lines, $(vBVOut) GRP / recycling values;
+
+        // I collect the class members per value and keep only values that point to exactly one member.
+        BV_Members_All:
+        LOAD DISTINCT
+            Trim(CLASS)        AS BVM_Class,
+            Upper(Trim(ATWRT)) AS BVM_Val,
+            $(vNormMat(OBJEK)) AS BVM_Member
+        FROM [$(vC200)] (qvd)
+        WHERE ((Trim(CLASS) = 'E1PLP_KG' AND Num#(Trim(ATINN)) = 974)
+            OR (Trim(CLASS) = 'E0RC_KG'  AND Num#(Trim(ATINN)) = 1228))
+          AND Len(Trim(ATWRT)) > 0;
+
+        BV_Members:
+        NOCONCATENATE
+        LOAD
+            BVM_Class & '|' & BVM_Val AS BVM_Key,
+            BVM_Class,
+            BVM_Val,
+            Count(DISTINCT BVM_Member) AS BVM_N,
+            Only(BVM_Member)           AS BVM_Member,
+            Concat(DISTINCT BVM_Member, ', ') AS BVM_All
+        RESIDENT BV_Members_All
+        GROUP BY BVM_Class, BVM_Val;
+
+        DROP TABLE BV_Members_All;
+
+        STORE BV_Members INTO [$(vOut)/Board_GRP_Members.csv] (txt);
+
+        // I take the contexts with a grade that occurs in the variant tables.
+        Tmp_BVCtx:
+        NOCONCATENATE
+        LOAD
+            Cfg_Ctx       AS BV_Ctx,
+            Cfg_Plant     AS BV_Plant,
+            Cfg_Grade     AS BV_Grade,
+            Cfg_TH_mm_Num AS BV_TH
+        RESIDENT Cfg_Wide
+        WHERE Len(Cfg_Grade) > 0
+          AND Exists(BV_Grade, Cfg_Grade);
+
+        LET vBVCtx = Alt(NoOfRows('Tmp_BVCtx'), 0);
+        TRACE >>> Board variant tables: configuration rows with a known grade $(vBVCtx);
+
+        IF $(vBVCtx) > 0 THEN
+
+            INNER JOIN (Tmp_BVCtx)
+            LOAD BV_Grade, BV_LineKey, BV_Table, BV_THFrom, BV_THTo, BV_LinePlant, BV_LineWerks
+            RESIDENT BV_Lines;
+
+            // I keep the lines where the thickness is inside the range and the line is valid for the plant.
+            Tmp_BVHit:
+            NOCONCATENATE
+            LOAD DISTINCT BV_Ctx, BV_Plant, BV_LineKey, BV_Table
+            RESIDENT Tmp_BVCtx
+            WHERE (Len(BV_THFrom) = 0
+                   OR (IsNum(BV_TH) AND BV_TH >= BV_THFrom - 0.000001 AND BV_TH <= BV_THTo + 0.000001))
+              AND (Len(BV_LinePlant) = 0 OR BV_LinePlant = '*' OR BV_LinePlant = BV_Plant)
+              AND (Len(BV_LineWerks) = 0 OR BV_LineWerks = BV_Plant);
+
+            DROP TABLE Tmp_BVCtx;
+
+            INNER JOIN (Tmp_BVHit)
+            LOAD BV_LineKey, BV_Class, BV_Val, BVM_Key RESIDENT BV_Out;
+
+            LEFT JOIN (Tmp_BVHit)
+            LOAD BVM_Key, BVM_N, BVM_Member, BVM_All RESIDENT BV_Members;
+
+            // I keep one result per context, plant and class.
+            Tmp_BVRes:
+            NOCONCATENATE
+            LOAD
+                BV_Ctx,
+                BV_Plant,
+                BV_Class,
+                ApplyMap('Map_ClassCLINT', BV_Class, Null()) AS BV_CLINT,
+                Count(DISTINCT BV_Val)       AS BV_NVal,
+                Concat(DISTINCT BV_Val, ', ') AS BV_Vals,
+                Concat(DISTINCT BV_Table, ', ') AS BV_Tables,
+                Only(BVM_Member)             AS BV_Member,
+                Max(BVM_N)                   AS BV_MaxMembers
+            RESIDENT Tmp_BVHit
+            GROUP BY BV_Ctx, BV_Plant, BV_Class;
+
+            DROP TABLE Tmp_BVHit;
+
+            STORE Tmp_BVRes INTO [$(vOut)/Board_VarTab_Match.csv] (txt);
+
+            CONCATENATE (Cfg_Match)
+            LOAD
+                BV_Ctx & '|' & BV_Plant & '|' & BV_CLINT AS CF_Key,
+                BV_Ctx                                   AS CF_Ctx,
+                BV_Plant                                 AS CF_Plant,
+                BV_CLINT                                 AS CF_CLINT,
+                BV_Member                                AS CF_Member,
+                'board variant table via configuration'  AS CF_Source
+            RESIDENT Tmp_BVRes
+            WHERE Len(BV_Member) > 0
+              AND Len(BV_CLINT) > 0
+              AND NOT Exists(CF_Key, BV_Ctx & '|' & BV_Plant & '|' & BV_CLINT);
+
+            Tmp_BVStat:
+            LOAD
+                Sum(If(Len(BV_Member) > 0, 1, 0))                       AS S_Ok,
+                Sum(If(BV_NVal > 1, 1, 0))                              AS S_MultiVal,
+                Sum(If(BV_NVal = 1 AND Len(BV_Member) = 0, 1, 0))       AS S_NoMember
+            RESIDENT Tmp_BVRes;
+
+            LET vBVOk    = Alt(Peek('S_Ok', 0, 'Tmp_BVStat'), 0);
+            LET vBVMulti = Alt(Peek('S_MultiVal', 0, 'Tmp_BVStat'), 0);
+            LET vBVNoMem = Alt(Peek('S_NoMember', 0, 'Tmp_BVStat'), 0);
+            DROP TABLES Tmp_BVStat, Tmp_BVRes;
+
+            TRACE >>> Board variant tables: resolved $(vBVOk), several GRP values $(vBVMulti), no unique member $(vBVNoMem);
+
+        ENDIF
+
+        CALL DropIfExists('Tmp_BVCtx');
+        DROP TABLES BV_Lines, BV_Out, BV_Members;
+
+    ELSE
+        TRACE >>> Board_VarTab.qvd not found, board variant table step skipped;
+    ENDIF
+
+    // I map each configuration field to a class characteristic (ATBEZ without brackets); the key is grade/thickness.
+    Map_CfgChar:
+    LOAD * INLINE [
+    CM_Field, CM_ATBEZ, CM_Key
+    Cfg_Grade, GRADE, 1
+    Cfg_Grade, GR_BS1, 1
+    Cfg_Grade, GR_BS2D, 1
+    Cfg_Grade, GRADE BOARD, 1
+    Cfg_TH_mm, THICKNESS MM, 1
+    Cfg_TH_mm, TH_BS1 MM, 1
+    Cfg_TH_mm, TH_BS2D MM, 1
+    Cfg_TH_in, TH_PS1 IN, 1
+    Cfg_L_mm, L_BS1 MM, 0
+    Cfg_L_mm, L_BS2D MM, 0
+    Cfg_W_mm, W_BS1 MM, 0
+    Cfg_W_mm, W_BS2D MM, 0
+    Cfg_W_mm, W_PS1 MM, 0
+    Cfg_W_in, W_PS1 IN, 0
+    Cfg_DO_mm, DO_PS1 MM, 0
+    Cfg_DO_in, DO_PS1 IN, 0
+    Cfg_Core, CORE PS1, 0
+    ];
+
+    // I get the characteristics of the classes of the open class items.
+    Cfg_ClassChars:
+    LOAD DISTINCT
+        ApplyMap('Map_ClassCLINT', Trim(CLASS), Null()) AS CC_CLINT,
+        Text(Trim(ATINN))                               AS CC_ATINN,
+        PurgeChar(Upper(Trim(ATBEZ)), '[]()')           AS CM_ATBEZ
+    FROM [$(vC200)] (qvd)
+    WHERE Exists(O_Class, Trim(CLASS));
+
+    INNER JOIN (Cfg_ClassChars)
+    LOAD CM_Field, CM_ATBEZ, CM_Key RESIDENT Map_CfgChar;
+
+    DROP TABLE Map_CfgChar;
+
+    // I keep the compared characteristics per class for the tiers in CfgSig.
+    Cfg_CC:
+    LOAD DISTINCT
+        CC_CLINT AS K_CLINT,
+        CC_ATINN AS K_ATINN,
+        CM_Key   AS K_Key
+    RESIDENT Cfg_ClassChars
+    WHERE Len(CC_CLINT) > 0;
+
+    // I load the member values of these classes.
+    Cfg_MV:
+    LOAD DISTINCT
+        ApplyMap('Map_ClassCLINT', Trim(CLASS), Null()) AS MV_CLINT,
+        Text(Trim(ATINN))                               AS MV_ATINN,
+        $(vNormMat(OBJEK))                              AS MV_Member,
+        $(vCharVal)                                     AS MV_Val
+    FROM [$(vC200)] (qvd)
+    WHERE Exists(O_Class, Trim(CLASS));
+
+    // I bring the configuration values into long format and map them to class characteristics.
+    Cfg_Long:
+    CROSSTABLE (CM_Field, Cfg_Val, 2)
+    LOAD
+        Cfg_Ctx,
+        Cfg_Plant,
+        Cfg_Grade,
+        Cfg_TH_mm,
+        Cfg_TH_in,
+        Cfg_L_mm,
+        Cfg_W_mm,
+        Cfg_W_in,
+        Cfg_DO_mm,
+        Cfg_DO_in,
+        Cfg_Core
+    RESIDENT Cfg_Wide;
+
+    DROP TABLE Cfg_Wide;
+
+    Cfg_CV:
+    NOCONCATENATE
+    LOAD Cfg_Ctx, Cfg_Plant, CM_Field, Cfg_Val
+    RESIDENT Cfg_Long
+    WHERE Len(Cfg_Val) > 0;
+
+    DROP TABLE Cfg_Long;
+
+    INNER JOIN (Cfg_CV)
+    LOAD CM_Field, CC_CLINT, CC_ATINN, CM_Key
+    RESIDENT Cfg_ClassChars
+    WHERE Len(CC_CLINT) > 0;
+
+    DROP TABLE Cfg_ClassChars;
+
+    // CF2) I compare all mapped characteristics, CF3) only grade + thickness.
+    CALL CfgSig('configuration match', 0);
+    CALL CfgSig('configuration match, grade and thickness', 1);
+
+    DROP TABLES Cfg_CV, Cfg_MV, Cfg_CC;
+
+    LET vCfgMatch = Alt(NoOfRows('Cfg_Match'), 0) - 1;
+    TRACE >>> Configuration: context/class combinations with a member: $(vCfgMatch);
+
+    IF $(vCfgMatch) > 0 THEN
+        // I write the configuration matches to a review file.
+        STORE Cfg_Match INTO [$(vOut)/Class_Item_Config.csv] (txt);
+    ENDIF
+
+ELSE
+    TRACE >>> Config_FMATs.qvd not found, configuration step skipped;
+ENDIF
+
+
+// P) Pulp shortcut (V4.0)
+// P1) I extend the Z-table for paper: grade + thickness of the context
+// (material number, else configuration) -> same plant, else any
+// paper mill with the same grade + thickness, else grade only.
+// I only use unique GRP / recycling values.
+// P2) Common pulp: if all candidate members of an open class item lead
+// to the same pulp mixture (E1_H / E3_H), I continue directly with
+// that pulp mixture. My candidates are: same grade + thickness, else same
+// grade, else all members of the class.
+// I put the results into Cfg_Match (used for parent and root in the explosion).
+
+// I read grade + thickness from the material number:
+//   board  E14006.00670.051  -> grade 4006,  6.70 mm
+//   paper  E3EK525.0075R2449 -> grade EK525, 0.075 mm (thickness code 75)
+SET vNoGrade = If(Left($1, 2) = 'E1' AND Mid($1, 7, 1) = '.' AND Len(Mid($1, 8, 5)) = 5 AND Len(PurgeChar(Mid($1, 8, 5), '0123456789')) = 0, Upper(Mid($1, 3, 4)), If(Left($1, 2) = 'E3' AND Mid($1, 8, 1) = '.' AND Len(Mid($1, 9, 4)) = 4 AND Len(PurgeChar(Mid($1, 9, 4), '0123456789')) = 0, Upper(Mid($1, 3, 5))));
+SET vNoTH    = If(Left($1, 2) = 'E1' AND Mid($1, 7, 1) = '.' AND Len(Mid($1, 8, 5)) = 5 AND Len(PurgeChar(Mid($1, 8, 5), '0123456789')) = 0, Num#(Mid($1, 8, 5)) / 100, If(Left($1, 2) = 'E3' AND Mid($1, 8, 1) = '.' AND Len(Mid($1, 9, 4)) = 4 AND Len(PurgeChar(Mid($1, 9, 4), '0123456789')) = 0, Num#(Mid($1, 9, 4)) / 1000));
+SET vTHKey   = If(IsNum($1), Text(Num(Round($1, 0.001), '0.000')));
+SET vIsPulp  = WildMatch($1, 'E1_H.*', 'E3_H.*');
+
+// I collect the contexts: parents of open class items, and roots for the pulp-relevant classes.
+P_Ctx:
+LOAD DISTINCT
+    %Parent_ID AS P_Ctx,
+    %Plant_ID  AS P_Plant,
+    O_CLINT    AS P_CLINT,
+    O_Class    AS P_Class
+RESIDENT Class_Open;
+
+Tmp_RootPlant:
+LOAD DISTINCT %Parent_ID AS RP_Root, %Plant_ID AS RP_Plant
+RESIDENT Edges
+WHERE Exists(%Root_ID, %Parent_ID);
+
+CONCATENATE (Tmp_RootPlant)
+LOAD DISTINCT %Parent_ID AS RP_Root, %Plant_ID AS RP_Plant
+RESIDENT Class_Open
+WHERE Exists(%Root_ID, %Parent_ID);
+
+Tmp_RootClass:
+LOAD DISTINCT O_CLINT AS RC_CLINT, O_Class AS RC_Class
+RESIDENT Class_Open
+WHERE Match(O_Class, 'E1BS1_PC', 'E1BS2_PC', 'E1BS2D_PC', 'E1PLP_KG', 'E1LBB_KG', 'E1LBG_KG',
+                     'E3PLP_KG', 'E0RC_KG', 'E3SCD_KG', 'E3PSY_KG', 'E3PS1_KG', 'E3PS2_KG');
+
+JOIN (Tmp_RootPlant)
+LOAD RC_CLINT, RC_Class RESIDENT Tmp_RootClass;
+
+CONCATENATE (P_Ctx)
+LOAD DISTINCT
+    RP_Root  AS P_Ctx,
+    RP_Plant AS P_Plant,
+    RC_CLINT AS P_CLINT,
+    RC_Class AS P_Class
+RESIDENT Tmp_RootPlant
+WHERE Len(RC_CLINT) > 0;
+
+DROP TABLES Tmp_RootPlant, Tmp_RootClass;
+
+// I get grade + thickness of the contexts.
+Map_PGrade:
+MAPPING LOAD
+    $(vNormMat(OBJEK)),
+    Upper(Trim(ATWRT))
+FROM [$(vC001)] (qvd)
+WHERE Num#(Trim(ATINN)) = 1243;
+
+Tmp_GT:
+LOAD * INLINE [
+G_Ctx, G_Grade, G_TH, G_Prio
+#none#, #none#, , 9
+];
+
+CONCATENATE (Tmp_GT)
+LOAD DISTINCT
+    P_Ctx              AS G_Ctx,
+    $(vNoGrade(P_Ctx)) AS G_Grade,
+    $(vNoTH(P_Ctx))    AS G_TH,
+    1                  AS G_Prio
+RESIDENT P_Ctx
+WHERE Len($(vNoGrade(P_Ctx))) > 0;
+
+IF NOT IsNull(TableNumber('Ctx_GT_Cfg')) THEN
+    CONCATENATE (Tmp_GT)
+    LOAD G_Ctx, G_Grade, G_TH, 2 AS G_Prio
+    RESIDENT Ctx_GT_Cfg;
+    DROP TABLE Ctx_GT_Cfg;
+ENDIF
+
+CONCATENATE (Tmp_GT)
+LOAD DISTINCT
+    P_Ctx                                        AS G_Ctx,
+    ApplyMap('Map_PGrade', P_Ctx, Null())        AS G_Grade,
+    3                                            AS G_Prio
+RESIDENT P_Ctx
+WHERE Len(ApplyMap('Map_PGrade', P_Ctx, '')) > 0;
+
+// I keep one grade / thickness per context (best source; if it is ambiguous I leave it empty).
+P_GT:
+LOAD
+    G_Ctx                                   AS P_Ctx,
+    FirstSortedValue(DISTINCT G_Grade, G_Prio) AS P_Grade,
+    FirstSortedValue(DISTINCT G_TH, G_Prio)    AS P_TH
+RESIDENT Tmp_GT
+WHERE Len(G_Grade) > 0
+GROUP BY G_Ctx;
+
+DROP TABLE Tmp_GT;
+
+LEFT JOIN (P_Ctx)
+LOAD P_Ctx, P_Grade, P_TH RESIDENT P_GT;
+
+DROP TABLE P_GT;
+
+// I let the grade / thickness of the context on the class's own characteristics come first.
+IF NOT IsNull(TableNumber('Ctx_GT_Class')) THEN
+
+    Tmp_GTC:
+    LOAD
+        GC_Ctx                                         AS P_Ctx,
+        GC_CLINT                                       AS P_CLINT,
+        Only(If(GC_Role = 'G', Upper(GC_Val)))         AS PC_Grade,
+        Only(If(GC_Role = 'T', Alt(Num#(GC_Val, '', '.'), Num#(GC_Val, '', ',')))) AS PC_TH
+    RESIDENT Ctx_GT_Class
+    GROUP BY GC_Ctx, GC_CLINT;
+
+    DROP TABLE Ctx_GT_Class;
+
+    LEFT JOIN (P_Ctx)
+    LOAD P_Ctx, P_CLINT, PC_Grade, PC_TH RESIDENT Tmp_GTC;
+
+    DROP TABLE Tmp_GTC;
+
+    Tmp_PCtx:
+    NOCONCATENATE
+    LOAD
+        P_Ctx, P_Plant, P_CLINT, P_Class,
+        If(Len(PC_Grade) > 0, PC_Grade, P_Grade)                     AS P_Grade,
+        If(Len(PC_Grade) > 0, PC_TH, P_TH)                           AS P_TH
+    RESIDENT P_Ctx;
+
+    DROP TABLE P_Ctx;
+    RENAME TABLE Tmp_PCtx TO P_Ctx;
+
+ENDIF
+
+LET vPCtx = Alt(NoOfRows('P_Ctx'), 0);
+TRACE >>> Pulp shortcut: context/class combinations $(vPCtx);
+
+// P1) I use the extended Z-table (paper).
+IF NOT IsNull(TableNumber('ZZ_Lookup')) AND NOT IsNull(TableNumber('ZZ_Members')) THEN
+
+    Map_PZZ:
+    MAPPING LOAD ZZ_Key, ZZ_Val RESIDENT ZZ_Lookup;
+
+    Map_PZM:
+    MAPPING LOAD ZM_Key, ZM_Member RESIDENT ZZ_Members;
+
+    // I collect the Z-table rows per grade + thickness code and per grade (all plants).
+    Tmp_ZP:
+    LOAD
+        Upper(Trim(GRI))                            AS ZP_Grade,
+        Text(Num(Num#(Trim(GRM_G_PER_M2)), '0'))    AS ZP_TH,
+        'E3PLP_KG'                                  AS ZP_Class,
+        Upper(Trim(GRP))                            AS ZP_Val
+    FROM [$(vZZVC)] (qvd)
+    WHERE Len(Trim(GRP)) > 0 AND Upper(Trim(GRP)) <> 'NS';
+
+    CONCATENATE (Tmp_ZP)
+    LOAD
+        Upper(Trim(GRI))                            AS ZP_Grade,
+        Text(Num(Num#(Trim(GRM_G_PER_M2)), '0'))    AS ZP_TH,
+        'E0RC_KG'                                   AS ZP_Class,
+        Upper(Trim(GR_RC))                          AS ZP_Val
+    FROM [$(vZZVC)] (qvd)
+    WHERE Len(Trim(GR_RC)) > 0 AND Upper(Trim(GR_RC)) <> 'NS';
+
+    Tmp_ZPGT:
+    LOAD ZP_Grade & '|' & ZP_TH & '|' & ZP_Class AS ZPGT_Key, Only(ZP_Val) AS ZPGT_Val
+    RESIDENT Tmp_ZP
+    GROUP BY ZP_Grade, ZP_TH, ZP_Class;
+
+    Map_PZPGT:
+    MAPPING LOAD ZPGT_Key, ZPGT_Val RESIDENT Tmp_ZPGT WHERE Len(ZPGT_Val) > 0;
+
+    Tmp_ZPG:
+    LOAD ZP_Grade & '|' & ZP_Class AS ZPG_Key, Only(ZP_Val) AS ZPG_Val
+    RESIDENT Tmp_ZP
+    GROUP BY ZP_Grade, ZP_Class;
+
+    Map_PZPG:
+    MAPPING LOAD ZPG_Key, ZPG_Val RESIDENT Tmp_ZPG WHERE Len(ZPG_Val) > 0;
+
+    DROP TABLES Tmp_ZP, Tmp_ZPGT, Tmp_ZPG;
+
+    // I take the paper class items (pulp, recycling) with a known grade.
+    Tmp_P1:
+    LOAD
+        P_Ctx, P_Plant, P_CLINT, P_Class,
+        ApplyMap('Map_PZZ',   P_Plant & '|' & P_Grade & '|' & Text(Num(Round(P_TH * 1000), '0')) & '|' & P_Class, Null()) AS P1_V1,
+        ApplyMap('Map_PZPGT', P_Grade & '|' & Text(Num(Round(P_TH * 1000), '0')) & '|' & P_Class, Null())                 AS P1_V2,
+        ApplyMap('Map_PZPG',  P_Grade & '|' & P_Class, Null())                                                             AS P1_V3
+    RESIDENT P_Ctx
+    WHERE Match(P_Class, 'E3PLP_KG', 'E0RC_KG')
+      AND Len(P_Grade) > 0;
+
+    IF Alt(NoOfRows('Tmp_P1'), 0) > 0 THEN
+    CONCATENATE (Cfg_Match)
+    LOAD
+        P_Ctx & '|' & P_Plant & '|' & P_CLINT AS CF_Key,
+        P_Ctx                                 AS CF_Ctx,
+        P_Plant                               AS CF_Plant,
+        P_CLINT                               AS CF_CLINT,
+        P1_Member                             AS CF_Member,
+        P1_Source                             AS CF_Source
+    WHERE Len(P1_Member) > 0
+      AND NOT Exists(CF_Key, P_Ctx & '|' & P_Plant & '|' & P_CLINT);
+    LOAD
+        P_Ctx, P_Plant, P_CLINT,
+        ApplyMap('Map_PZM', P_Class & '|' & Alt(P1_V1, P1_V2, P1_V3), Null()) AS P1_Member,
+        If(Len(P1_V1) > 0, 'Z-table, same plant',
+          If(Len(P1_V2) > 0, 'Z-table, other paper mill',
+            'Z-table, grade only'))                                          AS P1_Source
+    RESIDENT Tmp_P1
+    WHERE Len(P1_V1) > 0 OR Len(P1_V2) > 0 OR Len(P1_V3) > 0;
+    ENDIF
+
+    CALL DropIfExists('Tmp_P1');
+
+ENDIF
+
+LET vP1 = Alt(NoOfRows('Cfg_Match'), 0) - 1;
+TRACE >>> Pulp shortcut: Cfg_Match rows after extended Z-table $(vP1);
+
+// P2) I find the common pulp of the candidate members.
+
+// I collect the pulp mixtures a material reaches: BOM items (1 or 2 levels), configuration, root match.
+P_MP:
+LOAD * INLINE [
+P_Mat, P_MPlant, P_Pulp
+#none#, #none#, #none#
+];
+
+CONCATENATE (P_MP)
+LOAD DISTINCT
+    %Parent_ID AS P_Mat,
+    %Plant_ID  AS P_MPlant,
+    %Child_ID  AS P_Pulp
+RESIDENT [$(vPEdges)]
+WHERE $(vIsPulp(%Child_ID));
+
+
+CONCATENATE (P_MP)
+LOAD DISTINCT
+    CF_Ctx    AS P_Mat,
+    CF_Plant  AS P_MPlant,
+    CF_Member AS P_Pulp
+RESIDENT Cfg_Match
+WHERE $(vIsPulp(CF_Member));
+
+CONCATENATE (P_MP)
+LOAD DISTINCT
+    %Root_ID AS P_Mat,
+    '*'      AS P_MPlant,
+    R_Member AS P_Pulp
+RESIDENT Root_Match
+WHERE $(vIsPulp(R_Member));
+
+// For paper materials I find the pulp via the Z-table on their own grade + thickness (any plant).
+IF NOT IsNull(TableNumber('ZZ_Members')) THEN
+    Tmp_PaperMem:
+    LOAD DISTINCT CM_Member AS PM_Mat
+    RESIDENT Class_Members
+    WHERE Len($(vNoGrade(CM_Member))) > 0 AND Left(CM_Member, 2) = 'E3';
+
+    IF Alt(NoOfRows('Tmp_PaperMem'), 0) > 0 THEN
+    CONCATENATE (P_MP)
+    LOAD
+        PM_Mat AS P_Mat,
+        '*'    AS P_MPlant,
+        ApplyMap('Map_PZM', 'E3PLP_KG|' & Alt(
+            ApplyMap('Map_PZPGT', $(vNoGrade(PM_Mat)) & '|' & Text(Num(Round($(vNoTH(PM_Mat)) * 1000), '0')) & '|E3PLP_KG', Null()),
+            ApplyMap('Map_PZPG',  $(vNoGrade(PM_Mat)) & '|E3PLP_KG', Null())), Null()) AS P_Pulp
+    RESIDENT Tmp_PaperMem;
+    ENDIF
+
+    CALL DropIfExists('Tmp_PaperMem');
+ENDIF
+
+// I also count a member that is itself a pulp mixture.
+CONCATENATE (P_MP)
+LOAD DISTINCT CM_Member AS P_Mat, '*' AS P_MPlant, CM_Member AS P_Pulp
+RESIDENT Class_Members
+WHERE $(vIsPulp(CM_Member));
+
+// I find the pulp reached through deeper BOM levels (up to vPulpHops levels below the material).
+Tmp_H:
+LOAD DISTINCT
+    %Parent_ID AS H_Mat,
+    %Plant_ID  AS H_Plant,
+    %Child_ID  AS H_Child
+RESIDENT [$(vPEdges)]
+WHERE NOT $(vIsPulp(%Child_ID))
+  AND NOT $(vIsPulp(%Parent_ID));
+
+Tmp_PKey:
+LOAD DISTINCT P_Mat & '|' & P_MPlant & '|' & P_Pulp AS P_Key RESIDENT P_MP;
+
+FOR vH = 1 TO $(vPulpHops)
+
+    LET vMPBefore = Alt(NoOfRows('P_MP'), 0);
+
+    Tmp_HN:
+    NOCONCATENATE
+    LOAD H_Mat, H_Plant, H_Child RESIDENT Tmp_H;
+
+    INNER JOIN (Tmp_HN)
+    LOAD P_Mat AS H_Child, P_MPlant AS H_Plant, P_Pulp AS H_Pulp
+    RESIDENT P_MP
+    WHERE P_MPlant <> '*' AND Len(P_Pulp) > 0;
+
+    Tmp_HN2:
+    NOCONCATENATE
+    LOAD H_Mat, H_Plant, H_Child RESIDENT Tmp_H;
+
+    INNER JOIN (Tmp_HN2)
+    LOAD P_Mat AS H_Child, P_Pulp AS H_Pulp
+    RESIDENT P_MP
+    WHERE P_MPlant = '*' AND Len(P_Pulp) > 0;
+
+    CONCATENATE (Tmp_HN)
+    LOAD H_Mat, H_Plant, H_Child, H_Pulp RESIDENT Tmp_HN2;
+
+    DROP TABLE Tmp_HN2;
+
+    CONCATENATE (P_MP)
+    LOAD DISTINCT H_Mat AS P_Mat, H_Plant AS P_MPlant, H_Pulp AS P_Pulp
+    RESIDENT Tmp_HN
+    WHERE NOT Exists(P_Key, H_Mat & '|' & H_Plant & '|' & H_Pulp);
+
+    CONCATENATE (Tmp_PKey)
+    LOAD DISTINCT H_Mat & '|' & H_Plant & '|' & H_Pulp AS P_Key RESIDENT Tmp_HN;
+
+    DROP TABLE Tmp_HN;
+
+    LET vMPAfter = Alt(NoOfRows('P_MP'), 0);
+    TRACE >>> Pulp shortcut: level $(vH) below members, material/pulp rows $(vMPAfter);
+
+    IF $(vMPAfter) = $(vMPBefore) THEN
+        EXIT FOR;
+    ENDIF
+
+NEXT vH
+
+DROP TABLES Tmp_H, Tmp_PKey;
+
+LET vPMP = Alt(NoOfRows('P_MP'), 0);
+TRACE >>> Pulp shortcut: material/pulp rows $(vPMP);
+
+// I only count relevant members: they have a BOM in some plant or a known pulp.
+// Members without either (old or purchased variants) do not count for the share.
+Tmp_MRel:
+LOAD DISTINCT %Parent_ID AS MR_Mat RESIDENT [$(vPEdges)];
+
+CONCATENATE (Tmp_MRel)
+LOAD DISTINCT %Parent_ID AS MR_Mat RESIDENT Class_Open;
+
+CONCATENATE (Tmp_MRel)
+LOAD DISTINCT P_Mat AS MR_Mat RESIDENT P_MP WHERE Len(P_Pulp) > 0;
+
+// I collect the candidate members with grade + thickness, per class and plant of the contexts.
+P_Cand:
+LOAD DISTINCT
+    M_CLINT,
+    M_Mat,
+    M_Grade,
+    $(vTHKey(M_TH)) AS M_THK;
+LOAD
+    CLINT                                                        AS M_CLINT,
+    CM_Member                                                    AS M_Mat,
+    If(Len($(vNoGrade(CM_Member))) > 0, $(vNoGrade(CM_Member)), ApplyMap('Map_PGrade', CM_Member, Null())) AS M_Grade,
+    $(vNoTH(CM_Member))                                          AS M_TH
+RESIDENT Class_Members
+WHERE Exists(P_CLINT, CLINT)
+  AND Exists(MR_Mat, CM_Member);
+
+DROP TABLE Tmp_MRel;
+
+INNER JOIN (P_Cand)
+LOAD DISTINCT P_CLINT AS M_CLINT, P_Plant AS M_Plant RESIDENT P_Ctx;
+
+// I take the pulp in the same plant, else in any plant.
+LEFT JOIN (P_Cand)
+LOAD DISTINCT P_Mat AS M_Mat, P_MPlant AS M_Plant, P_Pulp AS M_PulpS
+RESIDENT P_MP
+WHERE P_MPlant <> '*' AND Len(P_Pulp) > 0;
+
+// I count the candidate members per tier (with or without a known pulp).
+P_N1:
+LOAD L1_Key, Count(DISTINCT M_Mat) AS L1_NM
+GROUP BY L1_Key;
+LOAD M_CLINT & '|' & M_Plant & '|' & M_Grade & '|' & M_THK AS L1_Key, M_Mat
+RESIDENT P_Cand
+WHERE Len(M_Grade) > 0 AND Len(M_THK) > 0;
+
+P_N2:
+LOAD L2_Key, Count(DISTINCT M_Mat) AS L2_NM
+GROUP BY L2_Key;
+LOAD M_CLINT & '|' & M_Plant & '|' & M_Grade AS L2_Key, M_Mat
+RESIDENT P_Cand
+WHERE Len(M_Grade) > 0;
+
+P_N3:
+LOAD L3_Key, Count(DISTINCT M_Mat) AS L3_NM
+GROUP BY L3_Key;
+LOAD M_CLINT & '|' & M_Plant AS L3_Key, M_Mat
+RESIDENT P_Cand;
+
+P_Cand2:
+LOAD * INLINE [
+M_CLINT, M_Plant, M_Mat, M_Grade, M_THK, M_Pulp
+#none#, #none#, #none#, #none#, #none#, #none#
+];
+
+CONCATENATE (P_Cand2)
+LOAD M_CLINT, M_Plant, M_Mat, M_Grade, M_THK, M_PulpS AS M_Pulp
+RESIDENT P_Cand
+WHERE Len(M_PulpS) > 0;
+
+Tmp_NoS:
+LOAD * INLINE [
+M_CLINT, M_Plant, M_Mat, M_Grade, M_THK
+#none#, #none#, #none#, #none#, #none#
+];
+
+CONCATENATE (Tmp_NoS)
+LOAD DISTINCT M_CLINT, M_Plant, M_Mat, M_Grade, M_THK
+RESIDENT P_Cand
+WHERE Len(M_PulpS) = 0;
+
+DROP TABLE P_Cand;
+
+INNER JOIN (Tmp_NoS)
+LOAD DISTINCT P_Mat AS M_Mat, P_Pulp AS M_Pulp
+RESIDENT P_MP
+WHERE Len(P_Pulp) > 0;
+
+IF Alt(NoOfRows('Tmp_NoS'), 0) > 0 THEN
+    CONCATENATE (P_Cand2)
+    LOAD M_CLINT, M_Plant, M_Mat, M_Grade, M_THK, M_Pulp RESIDENT Tmp_NoS;
+ENDIF
+
+CALL DropIfExists('Tmp_NoS');
+DROP TABLE P_MP;
+
+LET vPCand = Alt(NoOfRows('P_Cand2'), 0);
+TRACE >>> Pulp shortcut: candidate member/pulp rows $(vPCand);
+
+// I build lookups for grade + thickness, grade and class (count of pulps, and the pulp if it is unique).
+P_L1:
+LOAD L1_Key, Count(DISTINCT M_Pulp) AS L1_NP, Only(M_Pulp) AS L1_Pulp, Count(DISTINCT M_Mat) AS L1_NMP
+GROUP BY L1_Key;
+LOAD M_CLINT & '|' & M_Plant & '|' & M_Grade & '|' & M_THK AS L1_Key, M_Pulp, M_Mat
+RESIDENT P_Cand2
+WHERE Len(M_Grade) > 0 AND Len(M_THK) > 0;
+
+P_L2:
+LOAD L2_Key, Count(DISTINCT M_Pulp) AS L2_NP, Only(M_Pulp) AS L2_Pulp, Count(DISTINCT M_Mat) AS L2_NMP
+GROUP BY L2_Key;
+LOAD M_CLINT & '|' & M_Plant & '|' & M_Grade AS L2_Key, M_Pulp, M_Mat
+RESIDENT P_Cand2
+WHERE Len(M_Grade) > 0;
+
+P_L3:
+LOAD L3_Key, Count(DISTINCT M_Pulp) AS L3_NP, Only(M_Pulp) AS L3_Pulp, Count(DISTINCT M_Mat) AS L3_NMP
+GROUP BY L3_Key;
+LOAD M_CLINT & '|' & M_Plant AS L3_Key, M_Pulp, M_Mat
+RESIDENT P_Cand2;
+
+DROP TABLE P_Cand2;
+
+Tmp_P2:
+LOAD
+    P_Ctx, P_Plant, P_CLINT, P_Class, P_Grade,
+    P_CLINT & '|' & P_Plant & '|' & P_Grade & '|' & $(vTHKey(P_TH)) AS L1_Key,
+    P_CLINT & '|' & P_Plant & '|' & P_Grade                         AS L2_Key,
+    P_CLINT & '|' & P_Plant                                         AS L3_Key
+RESIDENT P_Ctx
+WHERE NOT Exists(CF_Key, P_Ctx & '|' & P_Plant & '|' & P_CLINT);
+
+IF Alt(NoOfRows('Tmp_P2'), 0) > 0 THEN
+
+    LEFT JOIN (Tmp_P2) LOAD L1_Key, L1_NM RESIDENT P_N1;
+    LEFT JOIN (Tmp_P2) LOAD L2_Key, L2_NM RESIDENT P_N2;
+    LEFT JOIN (Tmp_P2) LOAD L3_Key, L3_NM RESIDENT P_N3;
+    LEFT JOIN (Tmp_P2) LOAD L1_Key, L1_NP, L1_Pulp, L1_NMP RESIDENT P_L1;
+    LEFT JOIN (Tmp_P2) LOAD L2_Key, L2_NP, L2_Pulp, L2_NMP RESIDENT P_L2;
+    LEFT JOIN (Tmp_P2) LOAD L3_Key, L3_NP, L3_Pulp, L3_NMP RESIDENT P_L3;
+
+
+    // The narrowest candidate set that exists decides; it must have exactly one pulp,
+    // known for at least vMinPulpShare of the relevant candidate members.
+    Tmp_P3:
+    NOCONCATENATE
+    LOAD
+        *,
+        If(L1_NM > 0,
+             If(L1_NP = 1 AND L1_NMP / L1_NM >= $(vMinPulpShare), L1_Pulp),
+          If(L2_NM > 0,
+             If(L2_NP = 1 AND L2_NMP / L2_NM >= $(vMinPulpShare), L2_Pulp),
+             If(L3_NP = 1 AND L3_NMP / L3_NM >= $(vMinPulpShare), L3_Pulp)))         AS P2_Pulp,
+        If(L1_NM > 0, 'common pulp, same grade and thickness',
+          If(L2_NM > 0, 'common pulp, same grade',
+            'common pulp, all members'))                                            AS P2_Source
+    RESIDENT Tmp_P2;
+
+    DROP TABLE Tmp_P2;
+
+    // I write a review per class: why class items are or are not resolved by the common pulp.
+    P_Review:
+    LOAD
+        P_Class,
+        Count(P_Ctx)                                            AS Contexts,
+        Sum(If(Len(P_Grade) > 0, 1, 0))                         AS With_Grade,
+        Sum(If(L1_NM > 0, 1, 0))                                AS Tier_GradeThickness,
+        Sum(If(Alt(L1_NM, 0) = 0 AND L2_NM > 0, 1, 0))         AS Tier_Grade,
+        Sum(If(Alt(L1_NM, 0) = 0 AND Alt(L2_NM, 0) = 0, 1, 0)) AS Tier_AllMembers,
+        Sum(If(Len(P2_Pulp) > 0, 1, 0))                         AS Resolved,
+        Sum(If(Len(P2_Pulp) = 0 AND (L1_NP > 1 OR (Alt(L1_NM, 0) = 0 AND L2_NP > 1) OR (Alt(L1_NM, 0) = 0 AND Alt(L2_NM, 0) = 0 AND L3_NP > 1)), 1, 0)) AS Not_Resolved_Several_Pulps,
+        Sum(If(Len(P2_Pulp) = 0 AND NOT (L1_NP > 1 OR (Alt(L1_NM, 0) = 0 AND L2_NP > 1) OR (Alt(L1_NM, 0) = 0 AND Alt(L2_NM, 0) = 0 AND L3_NP > 1)), 1, 0)) AS Not_Resolved_Pulp_Unknown,
+        Max(L3_NM)                                              AS Members_Relevant,
+        Max(L3_NP)                                              AS Pulps_In_Class
+    RESIDENT Tmp_P3
+    GROUP BY P_Class;
+
+    STORE P_Review INTO [$(vOut)/Pulp_Shortcut_Review.csv] (txt);
+    DROP TABLE P_Review;
+
+    CONCATENATE (Cfg_Match)
+    LOAD
+        P_Ctx & '|' & P_Plant & '|' & P_CLINT AS CF_Key,
+        P_Ctx                                 AS CF_Ctx,
+        P_Plant                               AS CF_Plant,
+        P_CLINT                               AS CF_CLINT,
+        P2_Pulp                               AS CF_Member,
+        P2_Source                             AS CF_Source
+    RESIDENT Tmp_P3
+    WHERE Len(P2_Pulp) > 0
+      AND NOT Exists(CF_Key, P_Ctx & '|' & P_Plant & '|' & P_CLINT);
+
+    DROP TABLE Tmp_P3;
+
+ENDIF
+
+CALL DropIfExists('Tmp_P2');
+CALL DropIfExists('P_L1');
+CALL DropIfExists('P_L2');
+CALL DropIfExists('P_L3');
+CALL DropIfExists('P_N1');
+CALL DropIfExists('P_N2');
+CALL DropIfExists('P_N3');
+DROP TABLE P_Ctx;
+
+LET vP2 = Alt(NoOfRows('Cfg_Match'), 0) - 1;
+TRACE >>> Pulp shortcut: Cfg_Match rows after common pulp $(vP2);
+
+STORE Cfg_Match INTO [$(vOut)/Class_Item_Config.csv] (txt);
+
+CALL DropIfExists('Edges_BOM');
+
+CALL DropIfExists('ZZ_Lookup');
+CALL DropIfExists('ZZ_Members');
+
+// O) I use what was observed in production orders (RESB components + AFPO order header).
+// I count a consumed component for the order header AND, if filled, for its BAUGR.
+// A class item under parent P in root R gets the member of its class that was
+// consumed most often in orders of P, else of R (on a tie I take the most recently consumed).
+IF NOT IsNull(FileSize('$(vRESB)')) AND NOT IsNull(FileSize('$(vAFPO)')) THEN
+
+    Obs_Raw:
+    LOAD
+        AUFNR,
+        $(vNormMat(MATNR)) AS Obs_Child,
+        Trim(WERKS)        AS Obs_Plant,
+        $(vNormMat(BAUGR)) AS Obs_Assembly,
+        Alt(Num(Date#(Text(BDTER), 'YYYYMMDD')), Num(Date#(Text(BDTER), 'YYYY-MM-DD')), Num(BDTER), 0) AS Obs_Date
+    FROM [$(vRESB)] (qvd);
+    // V5.2: I keep reservations with the deletion flag. SAP sets the flag when an
+    // order is completed, so they hold the history of which variant was used.
+
+    // I load the order header material (optimized load on the order number).
+    Obs_Header_Tmp:
+    LOAD
+        AUFNR,
+        MATNR AS Obs_Header_Raw
+    FROM [$(vAFPO)] (qvd)
+    WHERE Exists(AUFNR);
+
+    IF NOT IsNull(TableNumber('Obs_Header_Tmp')) THEN
+
+        Obs_Orders:
+        NOCONCATENATE
+        LOAD DISTINCT
+            $(vNormMat(AUFNR))          AS Obs_Order,
+            $(vNormMat(Obs_Header_Raw)) AS Obs_Header
+        RESIDENT Obs_Header_Tmp;
+
+        DROP TABLE Obs_Header_Tmp;
+
+    ELSE
+
+        TRACE >>> AFPO: no exact order number match, trying without leading zeros;
+
+        Tmp_Order:
+        LOAD DISTINCT $(vNormMat(AUFNR)) AS Tmp_Order RESIDENT Obs_Raw;
+
+        Obs_Orders:
+        LOAD DISTINCT
+            $(vNormMat(AUFNR)) AS Obs_Order,
+            $(vNormMat(MATNR)) AS Obs_Header
+        FROM [$(vAFPO)] (qvd)
+        WHERE Exists(Tmp_Order, $(vNormMat(AUFNR)));
+
+        DROP TABLE Tmp_Order;
+
+    ENDIF
+
+    Obs_Lines:
+    NOCONCATENATE
+    LOAD
+        $(vNormMat(AUFNR)) AS Obs_Order,
+        Obs_Child,
+        Obs_Plant,
+        Obs_Assembly,
+        Obs_Date
+    RESIDENT Obs_Raw;
+
+    DROP TABLE Obs_Raw;
+
+    IF NOT IsNull(TableNumber('Obs_Orders')) THEN
+
+        INNER JOIN (Obs_Lines)
+        LOAD Obs_Order, Obs_Header RESIDENT Obs_Orders;
+
+        DROP TABLE Obs_Orders;
+
+        // I count the consumption per context: the order header ...
+        Obs_Ctx:
+        NOCONCATENATE
+        LOAD
+            Obs_Header AS Obs_Ctx,
+            Obs_Plant,
+            Obs_Child,
+            Obs_Order,
+            Obs_Date
+        RESIDENT Obs_Lines;
+
+        // ... then I count it for the assembly / phantom (BAUGR) ...
+        CONCATENATE (Obs_Ctx)
+        LOAD
+            Obs_Assembly AS Obs_Ctx,
+            Obs_Plant,
+            Obs_Child,
+            Obs_Order,
+            Obs_Date
+        RESIDENT Obs_Lines
+        WHERE Len(Obs_Assembly) > 0
+          AND Obs_Assembly <> Obs_Header;
+
+        // ... and I count the phantom itself as consumed in orders of the header.
+        CONCATENATE (Obs_Ctx)
+        LOAD
+            Obs_Header   AS Obs_Ctx,
+            Obs_Plant,
+            Obs_Assembly AS Obs_Child,
+            Obs_Order,
+            Obs_Date
+        RESIDENT Obs_Lines
+        WHERE Len(Obs_Assembly) > 0
+          AND Obs_Assembly <> Obs_Header;
+
+        DROP TABLE Obs_Lines;
+
+        LET vObsCtx = Alt(NoOfRows('Obs_Ctx'), 0);
+        TRACE >>> Observed consumption rows: $(vObsCtx);
+
+        // I flag the contexts that have orders at all (for the unresolved label).
+        Obs_Produced:
+        LOAD DISTINCT
+            Obs_Ctx   AS OPR_Ctx,
+            Obs_Plant AS OPR_Plant,
+            1         AS OPR_Flag
+        RESIDENT Obs_Ctx;
+
+        // I take the members of the classes of the open class items.
+        Tmp_Obs_Member:
+        LOAD DISTINCT
+            CM_Member AS Obs_Child,
+            CLINT     AS Obs_CLINT
+        RESIDENT Class_Members
+        WHERE Exists(O_CLINT, CLINT);
+
+        Obs_Cand:
+        LOAD
+            Obs_Ctx,
+            Obs_Plant,
+            Obs_Child,
+            Count(DISTINCT Obs_Order) AS Obs_Count,
+            Max(Obs_Date)             AS Obs_Last
+        RESIDENT Obs_Ctx
+        GROUP BY Obs_Ctx, Obs_Plant, Obs_Child;
+
+        DROP TABLE Obs_Ctx;
+
+        INNER JOIN (Obs_Cand)
+        LOAD Obs_Child, Obs_CLINT RESIDENT Tmp_Obs_Member;
+
+        DROP TABLE Tmp_Obs_Member;
+
+        // I pick one member per context + plant + class: most orders first, then the most recent.
+        Obs_Match:
+        NOCONCATENATE
+        LOAD * WHERE Len(OM_Member) > 0;
+        LOAD
+            Obs_Ctx    AS OM_Ctx,
+            Obs_Plant  AS OM_Plant,
+            Obs_CLINT  AS OM_CLINT,
+            FirstSortedValue(Obs_Child, -(Obs_Count * 100000 + Obs_Last)) AS OM_Member,
+            Max(Obs_Count)                                                AS OM_Orders,
+            Sum(Obs_Count)                                                AS OM_Total
+        RESIDENT Obs_Cand
+        GROUP BY Obs_Ctx, Obs_Plant, Obs_CLINT;
+
+        DROP TABLE Obs_Cand;
+
+        LET vOM = Alt(NoOfRows('Obs_Match'), 0);
+        TRACE >>> Observed: context/class combinations with a member: $(vOM);
+
+        IF $(vOM) > 0 THEN
+            // I write the observed matches to a review file.
+            STORE Obs_Match INTO [$(vOut)/Class_Item_Observed.csv] (txt);
+        ENDIF
+
+    ELSE
+        TRACE >>> AFPO: no order headers found, observed resolution skipped;
+        DROP TABLE Obs_Lines;
+    ENDIF
+
+ELSE
+    TRACE >>> RESB_Orders.qvd or AFPO.qvd not found, observed resolution skipped;
+ENDIF
+
+// I make sure the lookup tables always exist for the explosion loop.
+IF IsNull(TableNumber('Obs_Match')) THEN
+    Obs_Match:
+    LOAD * INLINE [
+    OM_Ctx, OM_Plant, OM_CLINT, OM_Member, OM_Orders, OM_Total
+    #none#, #none#, #none#, #none#, 0, 0
+    ];
+ENDIF
+
+IF IsNull(TableNumber('Obs_Produced')) THEN
+    Obs_Produced:
+    LOAD * INLINE [
+    OPR_Ctx, OPR_Plant, OPR_Flag
+    #none#, #none#, 0
+    ];
+ENDIF
+
+// X) I continue in the producing plant (V4.0).
+// I explode a material without a BOM in the chain plant but with a BOM in another
+// plant with that other BOM: I take the plant with production orders for it
+// first, else the lowest plant number. The chain keeps its plant; I mark the
+// copied items with "(BOM of plant ...)".
+// I allow up to vMaxXRounds rounds.
+SET vMaxXRounds = 8;
+
+// I collect the material/plant combinations that already have a BOM or open class items.
+Tmp_XHas:
+LOAD DISTINCT %Parent_ID & '|' & %Plant_ID AS X_HasKey RESIDENT Edges;
+
+CONCATENATE (Tmp_XHas)
+LOAD DISTINCT %Parent_ID & '|' & %Plant_ID AS X_HasKey RESIDENT Class_Open;
+
+// I collect the plants in which each material has a BOM.
+Tmp_XSrc:
+LOAD DISTINCT %Parent_ID AS XS_Mat, %Plant_ID AS XS_Plant RESIDENT Edges;
+
+CONCATENATE (Tmp_XSrc)
+LOAD DISTINCT %Parent_ID AS XS_Mat, %Plant_ID AS XS_Plant RESIDENT Class_Open;
+
+// I prefer the plant where the material is produced in orders, else the lowest plant number.
+Map_XProduced:
+MAPPING LOAD DISTINCT OPR_Ctx & '|' & OPR_Plant, 1 RESIDENT Obs_Produced;
+
+Tmp_XSrc2:
+LOAD
+    XS_Mat,
+    MinString(If(ApplyMap('Map_XProduced', XS_Mat & '|' & XS_Plant, 0) = 1, XS_Plant)) AS XS_PlantP,
+    MinString(XS_Plant)                                                               AS XS_PlantA
+RESIDENT Tmp_XSrc
+GROUP BY XS_Mat;
+
+Map_XSrc:
+MAPPING LOAD XS_Mat, If(Len(XS_PlantP) > 0, XS_PlantP, XS_PlantA) RESIDENT Tmp_XSrc2;
+
+DROP TABLES Tmp_XSrc, Tmp_XSrc2;
+
+// I keep the keys of the observed matches so I avoid duplicates when copying.
+Tmp_XOMKeys:
+LOAD DISTINCT OM_Ctx & '|' & OM_Plant & '|' & OM_CLINT AS X_OMKey RESIDENT Obs_Match;
+
+LET vXTotal = 0;
+
+FOR vX = 1 TO $(vMaxXRounds)
+
+    // I find materials reached in a plant where they have no BOM, but which have one elsewhere.
+    Tmp_XNeed:
+    LOAD * INLINE [
+    X_Mat, X_Plant
+    #none#, #none#
+    ];
+
+    CONCATENATE (Tmp_XNeed)
+    LOAD DISTINCT %Child_ID AS X_Mat, %Plant_ID AS X_Plant
+    RESIDENT Edges
+    WHERE NOT Exists(X_HasKey, %Child_ID & '|' & %Plant_ID)
+      AND Len(ApplyMap('Map_XSrc', %Child_ID, '')) > 0;
+
+    CONCATENATE (Tmp_XNeed)
+    LOAD DISTINCT CF_Member AS X_Mat, CF_Plant AS X_Plant
+    RESIDENT Cfg_Match
+    WHERE NOT Exists(X_HasKey, CF_Member & '|' & CF_Plant)
+      AND Len(ApplyMap('Map_XSrc', CF_Member, '')) > 0;
+
+    CONCATENATE (Tmp_XNeed)
+    LOAD DISTINCT OM_Member AS X_Mat, OM_Plant AS X_Plant
+    RESIDENT Obs_Match
+    WHERE NOT Exists(X_HasKey, OM_Member & '|' & OM_Plant)
+      AND Len(ApplyMap('Map_XSrc', OM_Member, '')) > 0;
+
+    Tmp_XNeed2:
+    NOCONCATENATE
+    LOAD DISTINCT
+        X_Mat,
+        X_Plant,
+        ApplyMap('Map_XSrc', X_Mat, '') AS X_Src
+    RESIDENT Tmp_XNeed
+    WHERE X_Mat <> '#none#';
+
+    DROP TABLE Tmp_XNeed;
+
+    LET vXNeed = Alt(NoOfRows('Tmp_XNeed2'), 0);
+    TRACE >>> Producing plant round $(vX): $(vXNeed) material/plant combinations;
+
+    IF $(vXNeed) = 0 THEN
+        CALL DropIfExists('Tmp_XNeed2');
+        EXIT FOR;
+    ENDIF
+
+    LET vXTotal = $(vXTotal) + $(vXNeed);
+
+    // I copy the material items.
+    Tmp_XE:
+    NOCONCATENATE
+    LOAD X_Mat AS %Parent_ID, X_Src AS %Plant_ID, X_Plant AS X_Target
+    RESIDENT Tmp_XNeed2;
+
+    INNER JOIN (Tmp_XE)
+    LOAD %Parent_ID, %Plant_ID, %Child_ID, Qty_Per_Parent, Qty_Unit, Item_Source
+    RESIDENT Edges;
+
+    CONCATENATE (Edges)
+    LOAD
+        %Parent_ID,
+        X_Target                                               AS %Plant_ID,
+        %Child_ID,
+        Qty_Per_Parent,
+        Qty_Unit,
+        Item_Source & ' (BOM of plant ' & %Plant_ID & ')'      AS Item_Source
+    RESIDENT Tmp_XE;
+
+    DROP TABLE Tmp_XE;
+
+    // I copy the open class items.
+    Tmp_XC:
+    NOCONCATENATE
+    LOAD X_Mat AS %Parent_ID, X_Src AS %Plant_ID, X_Plant AS X_Target
+    RESIDENT Tmp_XNeed2;
+
+    INNER JOIN (Tmp_XC)
+    LOAD %Parent_ID, %Plant_ID, O_CLINT, O_Class, Qty_Per_Parent, Qty_Unit
+    RESIDENT Class_Open;
+
+    CONCATENATE (Class_Open)
+    LOAD %Parent_ID, X_Target AS %Plant_ID, O_CLINT, O_Class, Qty_Per_Parent, Qty_Unit
+    RESIDENT Tmp_XC;
+
+    DROP TABLE Tmp_XC;
+
+    // I copy the configuration and order results of the material in its producing plant.
+    Tmp_XCF:
+    NOCONCATENATE
+    LOAD X_Mat AS CF_Ctx, X_Src AS CF_Plant, X_Plant AS X_Target
+    RESIDENT Tmp_XNeed2;
+
+    INNER JOIN (Tmp_XCF)
+    LOAD CF_Ctx, CF_Plant, CF_CLINT, CF_Member, CF_Source RESIDENT Cfg_Match;
+
+    CONCATENATE (Cfg_Match)
+    LOAD
+        CF_Ctx & '|' & X_Target & '|' & CF_CLINT AS CF_Key,
+        CF_Ctx,
+        X_Target AS CF_Plant,
+        CF_CLINT,
+        CF_Member,
+        CF_Source
+    RESIDENT Tmp_XCF
+    WHERE NOT Exists(CF_Key, CF_Ctx & '|' & X_Target & '|' & CF_CLINT);
+
+    DROP TABLE Tmp_XCF;
+
+    Tmp_XOM:
+    NOCONCATENATE
+    LOAD X_Mat AS OM_Ctx, X_Src AS OM_Plant, X_Plant AS X_Target
+    RESIDENT Tmp_XNeed2;
+
+    INNER JOIN (Tmp_XOM)
+    LOAD OM_Ctx, OM_Plant, OM_CLINT, OM_Member, OM_Orders, OM_Total RESIDENT Obs_Match;
+
+    CONCATENATE (Obs_Match)
+    LOAD OM_Ctx, X_Target AS OM_Plant, OM_CLINT, OM_Member, OM_Orders, OM_Total
+    RESIDENT Tmp_XOM
+    WHERE NOT Exists(X_OMKey, OM_Ctx & '|' & X_Target & '|' & OM_CLINT);
+
+    CONCATENATE (Tmp_XOMKeys)
+    LOAD DISTINCT OM_Ctx & '|' & X_Target & '|' & OM_CLINT AS X_OMKey RESIDENT Tmp_XOM;
+
+    DROP TABLE Tmp_XOM;
+
+    // I mark these material/plant combinations as handled.
+    CONCATENATE (Tmp_XHas)
+    LOAD DISTINCT X_Mat & '|' & X_Plant AS X_HasKey RESIDENT Tmp_XNeed2;
+
+    DROP TABLE Tmp_XNeed2;
+
+NEXT vX
+
+DROP TABLES Tmp_XHas, Tmp_XOMKeys;
+TRACE >>> Producing plant: $(vXTotal) material/plant combinations continued with the BOM of another plant;
+
+// I count the members per class (I label classes without members as "not used").
+Map_ClassCount:
+MAPPING LOAD DISTINCT CLINT, Alt(CM_Count, 0) RESIDENT Class_Edges WHERE Len(CLINT) > 0;
+
+// I create readable names for the placeholders.
+Tmp_Placeholder_Names:
+LOAD DISTINCT
+    '[' & Item_Class & ']' AS Placeholder_ID,
+    'Class ' & Item_Class & ', not resolved (' & Alt(CM_Count, 0) & ' candidates)' AS Placeholder_Name
+RESIDENT Class_Edges;
+
+// I drop the tables I no longer need before the explosion.
+DROP TABLES Tmp_ResolvedKeys, Class_Edges, Class_Members;
+
+// I start the frontier: each root is its own first parent.
+Frontier:
+LOAD
+    %Root_ID,
+    $(vNormMat(%Root_ID))             AS %Parent_ID,
+    '|' & $(vNormMat(%Root_ID)) & '|' AS BOM_Path
+RESIDENT Roots;
+
+DROP TABLE Roots;
+
+// Explosion loop: I go down the BOM by one level per round.
+// On level 1 I join on %Parent_ID only. From level 2 on, Frontier carries
+// %Plant_ID, so I join on %Parent_ID + %Plant_ID.
+LET vLevel = 0;
+
+DO WHILE vLevel < $(vMaxBOMLevel)
+
+    LET vLevel = vLevel + 1;
+
+    // I copy the frontier for the open class items.
+    Frontier_C:
+    NOCONCATENATE
+    LOAD * RESIDENT Frontier;
+
+    // I attach the material items and the class items resolved before the explosion.
+    INNER JOIN (Frontier)
+    LOAD
+        %Parent_ID,
+        %Plant_ID,
+        %Child_ID,
+        Qty_Per_Parent,
+        Qty_Unit,
+        Item_Source
+    RESIDENT Edges;
+
+    // I attach the open class items.
+    INNER JOIN (Frontier_C)
+    LOAD
+        %Parent_ID,
+        %Plant_ID,
+        O_CLINT,
+        O_Class,
+        Qty_Per_Parent,
+        Qty_Unit
+    RESIDENT Class_Open;
+
+    IF Alt(NoOfRows('Frontier_C'), 0) > 0 THEN
+
+        // O1) I look for the member consumed in orders of the direct parent.
+        LEFT JOIN (Frontier_C)
+        LOAD
+            OM_Ctx    AS %Parent_ID,
+            OM_Plant  AS %Plant_ID,
+            OM_CLINT  AS O_CLINT,
+            OM_Member AS OP_Member
+        RESIDENT Obs_Match;
+
+        // CF) I look at the configuration of the direct parent.
+        LEFT JOIN (Frontier_C)
+        LOAD
+            CF_Ctx    AS %Parent_ID,
+            CF_Plant  AS %Plant_ID,
+            CF_CLINT  AS O_CLINT,
+            CF_Member AS CP_Member,
+            CF_Source AS CP_Source
+        RESIDENT Cfg_Match;
+
+        // O2) I look for the member consumed in orders of the root.
+        LEFT JOIN (Frontier_C)
+        LOAD
+            OM_Ctx    AS %Root_ID,
+            OM_Plant  AS %Plant_ID,
+            OM_CLINT  AS O_CLINT,
+            OM_Member AS OR_Member
+        RESIDENT Obs_Match;
+
+        // CF) I look at the configuration of the root.
+        LEFT JOIN (Frontier_C)
+        LOAD
+            CF_Ctx    AS %Root_ID,
+            CF_Plant  AS %Plant_ID,
+            CF_CLINT  AS O_CLINT,
+            CF_Member AS CR_Member,
+            CF_Source AS CR_Source
+        RESIDENT Cfg_Match;
+
+        // B2) I look at the characteristic match on the root.
+        LEFT JOIN (Frontier_C)
+        LOAD %Root_ID, O_CLINT, R_Member RESIDENT Root_Match;
+
+        // I check whether parent / root have orders at all (for the unresolved label).
+        LEFT JOIN (Frontier_C)
+        LOAD
+            OPR_Ctx   AS %Parent_ID,
+            OPR_Plant AS %Plant_ID,
+            OPR_Flag  AS OPR_Parent_Flag
+        RESIDENT Obs_Produced;
+
+        LEFT JOIN (Frontier_C)
+        LOAD
+            OPR_Ctx   AS %Root_ID,
+            OPR_Plant AS %Plant_ID,
+            OPR_Flag  AS OPR_Root_Flag
+        RESIDENT Obs_Produced;
+
+        // I take the first member I find in this order and label where it came from; otherwise I keep the class placeholder.
+        CONCATENATE (Frontier)
+        LOAD
+            %Root_ID,
+            %Parent_ID,
+            BOM_Path,
+            %Plant_ID,
+            If(Len(OP_Member) > 0, OP_Member,
+              If(Len(CP_Member) > 0, CP_Member,
+                If(Len(OR_Member) > 0, OR_Member,
+                  If(Len(CR_Member) > 0, CR_Member,
+                    If(Len(R_Member) > 0, R_Member, '[' & O_Class & ']')))))      AS %Child_ID,
+            Qty_Per_Parent,
+            Qty_Unit,
+            If(Len(OP_Member) > 0, 'Class item (consumed in orders of parent)',
+              If(Len(CP_Member) > 0, 'Class item (' & CP_Source & ' of parent)',
+                If(Len(OR_Member) > 0, 'Class item (consumed in orders of root)',
+                  If(Len(CR_Member) > 0, 'Class item (' & CR_Source & ' of root)',
+                    If(Len(R_Member) > 0, 'Class item (root characteristic match)',
+                      If(ApplyMap('Map_ClassCount', O_CLINT, 0) = 0,
+                         'Class item (class without members, not used)',
+                        If(OPR_Parent_Flag = 1 OR OPR_Root_Flag = 1,
+                           'Class item (unresolved, not consumed in orders)',
+                           'Class item (unresolved, no orders in period)')))))))   AS Item_Source
+        RESIDENT Frontier_C;
+
+    ENDIF
+    CALL DropIfExists('Frontier_C');
+
+    // I stop when no rows are left.
+    LET vRows = Alt(NoOfRows('Frontier'), 0);
+    IF $(vRows) = 0 THEN
+        DROP TABLE Frontier;
+        EXIT DO;
+    ENDIF
+
+    // I build the new level and skip children that are already on the path, so I avoid cycles.
+    NewLevel:
+    NOCONCATENATE
+    LOAD
+        %Root_ID,
+        %Plant_ID,
+        %Parent_ID,
+        %Child_ID,
+        $(vLevel) AS BOM_Level,
+        Qty_Per_Parent,
+        Qty_Unit,
+        Item_Source,
+        BOM_Path & %Child_ID & '|' AS BOM_Path
+    RESIDENT Frontier
+    WHERE Index(BOM_Path, '|' & %Child_ID & '|') = 0;   // I guard against cycles on the full path.
+
+    DROP TABLE Frontier;
+
+    LET vRows = Alt(NoOfRows('NewLevel'), 0);
+    IF $(vRows) = 0 THEN
+        CALL DropIfExists('NewLevel');
+        EXIT DO;
+    ENDIF
+
+    // I stop if a level gets too big (this is usually caused by ambiguous class items).
+    IF $(vRows) > $(vMaxRowsPerLevel) THEN
+        TRACE >>> ERROR: level $(vLevel) has $(vRows) rows, explosion stopped. Check ambiguous class items;
+        DROP TABLE NewLevel;
+        EXIT DO;
+    ENDIF
+
+    TRACE >>> Level $(vLevel): $(vRows) rows;
+
+    // I append the new level to BOM_Explosion.
+    IF $(vLevel) = 1 THEN
+        BOM_Explosion:
+        NOCONCATENATE
+        LOAD * RESIDENT NewLevel;
+    ELSE
+        CONCATENATE (BOM_Explosion)
+        LOAD * RESIDENT NewLevel;
+    ENDIF
+
+    // The children become the parents of the next level.
+    Frontier:
+    NOCONCATENATE
+    LOAD DISTINCT
+        %Root_ID,
+        %Plant_ID,
+        %Child_ID AS %Parent_ID,
+        BOM_Path
+    RESIDENT NewLevel;
+
+    DROP TABLE NewLevel;
+
+LOOP
+
+// If the frontier still exists, I reached the level limit and I warn about it.
+IF NOT IsNull(TableNumber('Frontier')) THEN
+    TRACE >>> WARNING: vMaxBOMLevel reached, deeper levels may be cut off;
+    DROP TABLE Frontier;
+ENDIF
+
+// I drop the tables I only needed for the explosion.
+DROP TABLES Edges, Class_Open, Root_Match, Obs_Match, Obs_Produced, Cfg_Match;
+
+LET vFinalRows = NoOfRows('BOM_Explosion');
+TRACE >>> BOM_Explosion final rows: $(vFinalRows);
+
+// Enrichment: I add names, statuses and types to the explosion.
+// I collect the material names and add the placeholder names.
+Tmp_Names:
+LOAD
+    $(vNormMat(%Material_ID)) AS Tmp_Key,
+    Material                  AS Tmp_Name
+FROM [lib://QlikView_Prod_QVDs/20_ETBA/99_Dimensional_Model/03_Dimensions/Material.qvd]
+(qvd);
+
+IF Alt(NoOfRows('Tmp_Placeholder_Names'), 0) > 0 THEN
+    CONCATENATE (Tmp_Names)
+    LOAD
+        Placeholder_ID   AS Tmp_Key,
+        Placeholder_Name AS Tmp_Name
+    RESIDENT Tmp_Placeholder_Names;
+ENDIF
+
+// I map each material to its name.
+Map_MatName:
+MAPPING LOAD Tmp_Key, Tmp_Name
+RESIDENT Tmp_Names;
+
+DROP TABLE Tmp_Names;
+CALL DropIfExists('Tmp_Placeholder_Names');
+
+// I map each material to its status info.
+Map_MatStatus:
+MAPPING LOAD
+    $(vNormMat(%Material_ID)),
+    [Status info]
+FROM [lib://QlikView_Prod_QVDs/20_ETBA/99_Dimensional_Model/03_Dimensions/Material.qvd]
+(qvd);
+
+// I map each material to its material type.
+Map_MatType:
+MAPPING LOAD
+    $(vNormMat(%Material_ID)),
+    [Material Type]
+FROM [lib://QlikView_Prod_QVDs/20_ETBA/99_Dimensional_Model/03_Dimensions/Material.qvd]
+(qvd);
+
+// I map the cross-plant material status (MARA-MSTAE): 02 or empty = active, 09 = blocked.
+Map_MatXStatus:
+MAPPING LOAD
+    $(vNormMat(MATNR)),
+    Trim(MSTAE)
+FROM [lib://QlikView_Prod_QVDs/10_Common/MARA.qvd]
+(qvd);
+
+// I get the plant names from T001W, or use an empty map if the file is missing.
+IF NOT IsNull(FileSize('$(vT001W)')) THEN
+    Map_PlantName:
+    MAPPING LOAD
+        Trim(WERKS),
+        Trim(NAME1)
+    FROM [$(vT001W)] (qvd);
+ELSE
+    Map_PlantName:
+    MAPPING LOAD * INLINE [
+    Werk, Name
+    #none#, #none#
+    ];
+ENDIF
+
+// I add the names, statuses and types to every explosion row.
+BOM_Explosion_Final:
+NOCONCATENATE
+LOAD
+    %Root_ID                                                    AS %Material_ID,   // I use this to link to Material.
+    %Plant_ID                                                   AS [BOM Plant],
+    ApplyMap('Map_PlantName', %Plant_ID, 'Not in T001W')        AS [BOM Plant Name],
+    %Parent_ID,
+    %Child_ID                                                   AS %Component_ID,
+    BOM_Level,
+    Qty_Per_Parent,
+    Qty_Unit,
+    Item_Source                                                 AS [Item Source],
+    BOM_Path,
+    ApplyMap('Map_MatName',    %Parent_ID, '(no description)')  AS [Parent Material Name],
+    ApplyMap('Map_MatName',    %Child_ID,  '(no description)')  AS [Component Material Name],
+    ApplyMap('Map_MatStatus',  %Child_ID,  '(unknown)')         AS [Component Status info],
+    ApplyMap('Map_MatXStatus', %Child_ID,  '')                  AS [Component X-Plant Status],
+    ApplyMap('Map_MatType',    %Child_ID,  '(unknown)')         AS [Component Material Type]
+RESIDENT BOM_Explosion;
+
+DROP TABLE BOM_Explosion;
+RENAME TABLE BOM_Explosion_Final TO BOM_Explosion;
+
+// I build one row per complete chain (root -> ... -> leaf) and detect the leaves per plant.
+// First I collect every path that is the parent of another row, because these are not leaves.
+Tmp_NonLeaf:
+LOAD DISTINCT
+    [BOM Plant] & '#' & Left(BOM_Path, Len(BOM_Path) - Len(%Component_ID) - 1) AS Tmp_Parent_Key
+RESIDENT BOM_Explosion;
+
+// I keep only the leaf rows, split the path into levels and add the names.
+BOM_Chains:
+NOCONCATENATE
+LOAD
+    *,
+    ApplyMap('Map_PlantName', Chain_Plant, 'Not in T001W')                              AS [Chain Plant Name],
+    ApplyMap('Map_MatName', $(vNormMat(%Material_ID)), '(no description)')              AS [Root Material Name],
+    If(Len([Level 1]) > 0, ApplyMap('Map_MatName', [Level 1], '(no description)'))      AS [Level 1 Name],
+    If(Len([Level 2]) > 0, ApplyMap('Map_MatName', [Level 2], '(no description)'))      AS [Level 2 Name],
+    If(Len([Level 3]) > 0, ApplyMap('Map_MatName', [Level 3], '(no description)'))      AS [Level 3 Name],
+    If(Len([Level 4]) > 0, ApplyMap('Map_MatName', [Level 4], '(no description)'))      AS [Level 4 Name],
+    If(Len([Level 5]) > 0, ApplyMap('Map_MatName', [Level 5], '(no description)'))      AS [Level 5 Name],
+    If(Len([Level 6]) > 0, ApplyMap('Map_MatName', [Level 6], '(no description)'))      AS [Level 6 Name],
+    ApplyMap('Map_MatName',    Chain_Leaf_ID, '(no description)')                       AS [Leaf Material Name],
+    ApplyMap('Map_MatType',    Chain_Leaf_ID, '(unknown)')                              AS [Leaf Material Type],
+    ApplyMap('Map_MatXStatus', Chain_Leaf_ID, '')                                       AS [Leaf X-Plant Status]
+;
+LOAD
+    %Material_ID,
+    [BOM Plant]                          AS Chain_Plant,
+    BOM_Level                            AS Chain_Depth,
+    BOM_Path                             AS Chain_Path,
+    %Component_ID                        AS Chain_Leaf_ID,
+    [Item Source]                        AS Chain_Leaf_Source,
+    SubField(Mid(BOM_Path, 2, Len(BOM_Path) - 2), '|', 2)   AS [Level 1],
+    SubField(Mid(BOM_Path, 2, Len(BOM_Path) - 2), '|', 3)   AS [Level 2],
+    SubField(Mid(BOM_Path, 2, Len(BOM_Path) - 2), '|', 4)   AS [Level 3],
+    SubField(Mid(BOM_Path, 2, Len(BOM_Path) - 2), '|', 5)   AS [Level 4],
+    SubField(Mid(BOM_Path, 2, Len(BOM_Path) - 2), '|', 6)   AS [Level 5],
+    SubField(Mid(BOM_Path, 2, Len(BOM_Path) - 2), '|', 7)   AS [Level 6]
+RESIDENT BOM_Explosion
+WHERE NOT Exists(Tmp_Parent_Key, [BOM Plant] & '#' & BOM_Path);
+
+DROP TABLE Tmp_NonLeaf;
+
+// I add the attributes of the root material to each chain.
+LEFT JOIN (BOM_Chains)
+LOAD
+    %Material_ID,
+    [Brand Name]                                                                         AS [Root Brand Name],
+    If(IsNum([TH (mm)]),         Num([TH (mm)],         '0.###'), [TH (mm)])             AS [Root TH (mm)],
+    If(IsNum([Density (g/cm3)]), Num([Density (g/cm3)], '0.###'), [Density (g/cm3)])     AS [Root Density (g/cm3)],
+    [Paper colour]                                                                       AS [Root Paper colour],
+    Nitrogen                                                                             AS [Root Nitrogen],
+    Texture                                                                              AS [Root Texture],
+    [Air Permeability]                                                                   AS [Root Air Permeability],
+    [Status info]                                                                        AS [Root Status info],
+    MATERIAL_D                                                                           AS [Root Material D],
+    MATERIAL_E                                                                           AS [Root Material E],
+    MATERIAL_F                                                                           AS [Root Material F],
+    MATERIAL_UKR                                                                         AS [Root Material UKR],
+    [Material Type]                                                                      AS [Root Material Type]
+RESIDENT Material;
+
+// Output: I select the columns for my final file and store all results as CSV.
+BOM_Output:
+NOCONCATENATE
+LOAD
+    %Material_ID,
+    Chain_Plant,
+    [Chain Plant Name],
+    Chain_Path,
+    [Root Material Name],
+    [Level 1 Name],
+    [Level 2 Name],
+    [Level 3 Name],
+    [Level 4 Name],
+    [Level 5 Name],
+    [Level 6 Name],
+    Chain_Leaf_ID,
+    Chain_Leaf_Source,
+    [Leaf Material Name],
+    [Leaf Material Type],
+    [Leaf X-Plant Status],
+    [Root Brand Name],
+    [Root TH (mm)],
+    [Root Density (g/cm3)],
+    [Root Paper colour],
+    [Root Nitrogen],
+    [Root Texture],
+    [Root Air Permeability],
+    [Root Status info],
+    [Root Material D],
+    [Root Material E],
+    [Root Material F],
+    [Root Material UKR],
+    [Root Material Type]
+RESIDENT BOM_Chains;
+
+// I store my final output file.
+STORE [BOM_Output] INTO [$(vOut)/BOM_Output.csv] (txt);
+DROP TABLE BOM_Output;
+
+// I also store the full chains and the full explosion.
+STORE [BOM_Chains]    INTO [$(vOut)/BOM_Chains.csv] (txt);
+STORE [BOM_Explosion] INTO [$(vOut)/BOM_Explosion.csv] (txt);

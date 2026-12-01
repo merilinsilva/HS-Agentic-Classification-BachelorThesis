@@ -1,0 +1,1930 @@
+// This script prepares the tariff code (HTS) data of the materials.
+// I load the current S4 tariff codes per material and locale, the purchase order history
+// (EKBE, EKKO, EIPO, EKPO), the last purchase order, sales order and invoice per material,
+// and the material, product hierarchy, plant, vendor and company dimensions. Per material I
+// compare the HTS codes of the six ET purchasing orgs, pick the most common code and flag
+// codes that differ. At the end I build a calendar for the posting dates.
+
+// I keep a change log of this app as an inline table.
+LogTable:
+LOAD
+    Date(Date#(date_change, 'YYYY-MM-DD')) AS date_change,
+    authorizing_user,
+    implementation_user,
+    report_name,
+    report_id,
+    ticket_id,
+    change_system,
+    change_type,
+    change_description,
+    time_implement_minutes,
+    implemented
+INLINE [
+date_change, authorizing_user, implementation_user, report_name, report_id, ticket_id, change_system, change_type, change_description, time_implement_minutes, implemented
+2026-09-08, Marco Krieg, Dan Cronauer, Treecability, 37b9b442-9dde-4ada-b885-09e07454d537, D_1619_2026, Bee360, Both, "Added logging feature, changed backend Tariff to current S4 solution, mapped based on material / locale / most recent combo, built page and data to demands request", 480, 1
+
+];
+
+// I map material + sales org to the sales status (VMSTA).
+Map_SD_Status:
+mapping LOAD
+    MATNR & VKORG,
+    VMSTA
+FROM [lib://QlikView_Prod/10_QVDs/05_ETL/MVKE.qvd]
+(qvd);
+
+// I map only the sales orgs starting with 5 (ET), so a value of 1 means ET sells the material.
+Map_SD_ET_Relevant:
+mapping LOAD
+    MATNR,
+    1
+FROM [lib://QlikView_Prod/10_QVDs/05_ETL/MVKE.qvd]
+(qvd)
+WHERE WildMatch(VKORG, '5*');
+
+// I load the plants with their country, tariff scheme (STCTS) and purchasing org to build my scheme maps.
+Plant:
+LOAD
+    LAND1,
+    WERKS,
+    STCTS,
+    EKORG
+FROM [lib://QlikView_Prod/10_QVDs/20_ETBA/99_Dimensional_Model/02_Facts/F_PlantScheme_S4.qvd]
+(qvd);
+
+// I map each plant to its tariff scheme.
+Map_plant_to_scheme:
+mapping Load
+	WERKS,
+    STCTS
+resident Plant;
+
+// I map each purchasing org to its tariff scheme.
+Map_porg_to_scheme:
+mapping Load
+	EKORG,
+    STCTS
+resident Plant;
+
+// I drop the plant table, because I only needed it for the maps.
+Drop Table Plant;
+
+// I load the current tariff codes per material and locale in the new S4 format (I no longer use STAWN).
+Tariffs:
+LOAD
+    %TariffKey,
+    %TariffCode,
+    DB_KEY,
+    %FullKey,
+    %Material_LocaleKey,
+    LocaleLink,
+    MATNR as %Material_ID,
+    ValidFromLink,
+    ValidToLink,
+    TCLRM,
+    CREA_DATE_TIME,
+    CREA_UNAME,
+    LCHG_DATE_TIME,
+    LCHG_UNAME,
+    CurrentMaterialTariffFlag,
+    LocalTariff,
+    MaxValidFromTariff,
+    MaxValidToTariff,
+    TCNID,
+    BEMEH,
+    BEME2,
+    CUOM1,
+    CUOM2,
+    ERNAM,
+    CRTSP,
+    AENAM,
+    CHTSP,
+    TextTariffCode
+FROM [lib://QlikView_Prod/10_QVDs/20_ETBA/99_Dimensional_Model/02_Facts/F_TariffCodes_S4.qvd]
+(qvd)
+WHERE CurrentMaterialTariffFlag = 1;
+
+
+// I keep the list of currently used tariff codes.
+TariffCode_Filter:
+LOAD DISTINCT
+    %TariffCode
+Resident Tariffs
+WHERE CurrentMaterialTariffFlag = 1;
+
+// I map scheme + material to the currently active commodity (HTS) code, so I can use it for the PO lines.
+Map_Scheme_and_Material_to_HTS:
+mapping Load
+	%Material_LocaleKey, // I note that the key is locale first, then material.
+    %TariffCode
+resident Tariffs;
+
+// I map scheme + material to the highest tariff remark (TCLRM).
+Map_Scheme_and_Material_to_Remark:
+mapping Load
+	%Material_LocaleKey, // I note that the key is locale first, then material.
+    max(TCLRM)
+resident Tariffs
+group by %Material_LocaleKey;
+
+// I map each material to the date of its last tariff change (MARITC).
+Map_lastchange_MARITC:
+mapping Load
+	[%Material_ID],
+    max(LCHG_DATE_TIME)
+resident Tariffs
+group by [%Material_ID];
+
+
+// I drop the tariff table, because from now on I only need the maps.
+drop table Tariffs;
+
+// I get the last purchase order and its date per material (Marco asked for the last PO and SO date).
+EKPO_Latest_PO:
+LOAD
+    MATNR as %Material_ID,
+    Max(BUDAT) as Last_PO_Date,
+    FirstSortedValue(
+        EBELN,
+        -(Num(BUDAT) * 100000000000000 + Num(EBELN) * 100000 + Num(EBELP))
+    ) as Last_PO
+FROM [lib://QlikView_Prod/10_QVDs/10_Common/EKBE.qvd]
+(qvd)
+WHERE Not IsNull(MATNR)
+GROUP BY MATNR;
+
+// I map each material to the date of its last PO.
+Map_Material_to_Last_PO_Date:
+MAPPING LOAD
+    %Material_ID,
+    Last_PO_Date
+RESIDENT EKPO_Latest_PO;
+
+
+// I map each material to its last PO.
+Map_Material_to_Last_PO:
+MAPPING LOAD
+    %Material_ID,
+    Last_PO
+RESIDENT EKPO_Latest_PO;
+
+
+
+
+DROP TABLE EKPO_Latest_PO;
+
+// I get the last sales order and its date per material.
+VBAP_Latest_SO:
+LOAD
+    MATNR as %Material_ID,
+    Max(ERDAT) as Last_SO_Date,
+    FirstSortedValue(
+        VBELN,
+        -(Num(ERDAT) * 100000000000000 + Num(VBELN) * 100000 + Num(POSNR))
+    ) as Last_SO
+FROM [lib://QlikView_Prod/10_QVDs/10_Common/VBAP.qvd]
+(qvd)
+WHERE Not IsNull(MATNR)
+GROUP BY MATNR;
+
+
+
+// I map each material to the date of its last SO.
+Map_Material_to_Last_SO_Date:
+MAPPING LOAD
+    %Material_ID,
+    Last_SO_Date
+RESIDENT VBAP_Latest_SO;
+
+
+// I map each material to its last SO.
+Map_Material_to_Last_SO:
+MAPPING LOAD
+    %Material_ID,
+    Last_SO
+RESIDENT VBAP_Latest_SO;
+
+drop table VBAP_Latest_SO;
+
+// I load the invoice headers so I can map the billing date (FKDAT) to the invoice items.
+VBRK_Latest_Invoice:
+LOAD
+    VBELN as %Invoice_ID,
+    FKDAT as Invoice_Date
+     
+FROM [lib://QlikView_Prod/10_QVDs/10_Common/VBRK.qvd]
+(qvd);
+
+// I map each invoice to its billing date for the item table.
+Map_Invoice_to_Billing_Date:
+MAPPING LOAD
+    %Invoice_ID,
+    Invoice_Date
+RESIDENT VBRK_Latest_Invoice;
+
+
+
+drop table VBRK_Latest_Invoice;
+
+// I get the invoice/date combinations per material.
+// I use DISTINCT to remove repeated material/invoice positions.
+VBRP_Invoice_Candidates:
+LOAD DISTINCT
+    MATNR as %Material_ID,
+    VBELN as Invoice_ID,
+    ApplyMap(
+        'Map_Invoice_to_Billing_Date',
+        VBELN,
+        Null()
+    ) as Invoice_Date
+FROM [lib://QlikView_Prod/10_QVDs/10_Common/VBRP.qvd]
+(qvd)
+WHERE Not IsNull(MATNR);
+
+// I remove the invoices that do not exist in VBRK.
+VBRP_Invoice_Candidates_Valid:
+NoConcatenate
+LOAD
+    %Material_ID,
+    Invoice_ID,
+    Invoice_Date
+RESIDENT VBRP_Invoice_Candidates
+WHERE Not IsNull(Invoice_Date);
+
+DROP TABLE VBRP_Invoice_Candidates;
+
+// I find the actual maximum invoice date per material.
+VBRP_Last_Invoice_Date:
+LOAD
+    %Material_ID,
+    Max(Invoice_Date) as Last_Invoice_Date
+RESIDENT VBRP_Invoice_Candidates_Valid
+GROUP BY %Material_ID;
+
+// I attach that maximum date back to the candidate rows.
+LEFT JOIN (VBRP_Invoice_Candidates_Valid)
+LOAD
+    %Material_ID,
+    Last_Invoice_Date
+RESIDENT VBRP_Last_Invoice_Date;
+
+DROP TABLE VBRP_Last_Invoice_Date;
+
+// I keep only the invoices ON the material's latest date.
+// If there are several invoices on that date, I take the highest VBELN.
+VBRP_Latest_Invoice:
+LOAD
+    %Material_ID,
+    Max(Invoice_ID) as Last_Invoice,
+    Date(Max(Invoice_Date), 'YYYY-MM-DD') as Last_Invoice_Date
+RESIDENT VBRP_Invoice_Candidates_Valid
+WHERE Invoice_Date = Last_Invoice_Date
+GROUP BY %Material_ID;
+
+
+
+// I map each material to its last invoice and to its last invoice date.
+Map_Material_to_Last_Invoice:
+MAPPING LOAD
+    %Material_ID,
+    Last_Invoice
+RESIDENT VBRP_Latest_Invoice;
+
+Map_Material_to_Last_Invoice_Date:
+MAPPING LOAD
+    %Material_ID,
+    Last_Invoice_Date
+RESIDENT VBRP_Latest_Invoice;
+
+DROP TABLE VBRP_Latest_Invoice;
+
+// I load the goods receipts of the purchase orders (EKBE, BEWTP = E) of the last 4 years.
+EKBE1:
+LOAD
+//   [MANDT] as [Client_MANDT], 
+   [MWSKZ] as [Tax code_MWSKZ], 
+   [WAERS] as [Currency_WAERS], 
+   [BUDAT] as [Posting Date_BUDAT], 
+   [BUDAT] as %Reference_Date,
+   [BLDAT] as [Document Date_BLDAT], 
+   [SHKZG] as [Debit/Credit_SHKZG], 
+   [DMBTR] as [Amount in LC_DMBTR], 
+   [WRBTR] as [Amount_WRBTR], 
+   [CPUDT] as [Entered on_CPUDT], 
+   [CPUTM] as [Entered at_CPUTM], 
+   [XBLNR] as [Reference_XBLNR], 
+   [MATNR] as %Material_ID, 
+//   [BWTAR] as [Valuation Type_BWTAR], 
+   [SAPRL] as [SAP Release_SAPRL], 
+   [ERNAM] as [Created by_ERNAM], 
+   [WERKS] as %Plant_ID, 
+   // I look up the current HTS code via the scheme of the plant and the material.
+   applymap('Map_Scheme_and_Material_to_HTS', applymap('Map_plant_to_scheme',WERKS) & MATNR) as S4Code,
+   [MENGE] as [Quantity_MENGE], 
+   [EBELP] as [Purchase Order Item], 
+   [EBELN] as %PurchaseOrder_ID,
+   EBELN & EBELP AS %PurchaseOrderItem_ID, 
+   [KNUMV] as [Doc. condition_KNUMV], 
+   [CHARG] as [Batch_CHARG], 
+   [BWART] as [Movement Type_BWART], 
+   [ZEKKN] as [Seq.No.Acc.Ass._ZEKKN], 
+   [ELIKZ] as [Deliv. Compl._ELIKZ], 
+   [VGABE] as [Trans./ev. type_VGABE], 
+//   [WKURS] as [Exchange Rate_WKURS], 
+   [GJAHR] as [Mat. Doc. Year_GJAHR], 
+   [GRUND] as [Reason for Mvmt_GRUND], 
+   [BELNR] as [Material Doc._BELNR], 
+   [BUZEI] as [Mat. Doc.Item_BUZEI] 
+//   [J_SC_DIE_COMP_F] as [Die complete flag_J_SC_DIE_COMP_F], 
+//   [BPMNG] as [Qty. in OPUn_BPMNG], 
+//   [BAMNG] as [Quantity_BAMNG], 
+//   [BEWTP] as [PO History Cat._BEWTP], 
+//   [AREWR] as [GR/IR clr.value_AREWR], 
+//   [AREWB] as [GR/IR clr.value_AREWB], 
+//   [REWRB] as [FC invoice amnt_REWRB], 
+//   [LFGJA] as [Fisc.yr.ref.doc_LFGJA], 
+//   [LFBNR] as [Reference Doc._LFBNR], 
+//   [LFPOS] as [Ref. Doc. Item_LFPOS], 
+//   [SRVPOS] as [Service_SRVPOS], 
+//   [XWOFF] as [Calcn of val.Open_XWOFF], 
+//   [PACKNO] as [Package Number_PACKNO], 
+//   [INTROW] as [Service line_INTROW], 
+//   [WESBB] as [Val. GR BlStock OUn_WESBB], 
+//   [BPWEB] as [Val. GR BS OPUn_BPWEB], 
+//   [ETENS] as [Sequential No._ETENS], 
+//   [EVERE] as [Compliance_EVERE], 
+//   [LSMNG] as [Del. Note Qty_LSMNG], 
+//   [LSMEH] as [Del. Note Unit_LSMEH], 
+//   [XWSBR] as [RevGR desp. IR_XWSBR], 
+//   [WESBS] as [GR Bl.St. OUn_WESBS], 
+//   [BPWES] as [GR blocked stck_BPWES], 
+//   [REEWR] as [Invoice Value_REEWR], 
+//   [REFWR] as [Inv.value in FC_REFWR], 
+//   [EMATN] as [Material_EMATN], 
+//   [AREWW] as [GR/IR clr.value_AREWW], 
+//   [HSWAE] as [Local currency_HSWAE], 
+//   [XUNPL] as [UAcctAssignment_XUNPL], 
+//   [BEKKN] as [SeqNo.PO AccAss_BEKKN], 
+//   [LEMIN] as [SRV Returns Ind._LEMIN], 
+//   [MENGE_POP] as [Quantity_MENGE_POP], 
+//   [BPMNG_POP] as [Qty. in OPUn_BPMNG_POP], 
+//   [DMBTR_POP] as [Amount in LC_DMBTR_POP], 
+//   [WRBTR_POP] as [Amount_WRBTR_POP], 
+//   [WEORA] as [Origin Accept._WEORA], 
+//   [AREWR_POP] as [GR/IR clr.value_AREWR_POP], 
+//   [KUDIF] as [Exch.Rate Diff._KUDIF], 
+//   [RETAMT_FC] as [Retent. in Doc. Crcy_RETAMT_FC], 
+//   [RETAMT_LC] as [Retention in CC Crcy_RETAMT_LC], 
+//   [RETAMTP_FC] as [Retent. in Doc. Crcy_RETAMTP_FC], 
+//   [RETAMTP_LC] as [Retention in CC Crcy_RETAMTP_LC], 
+//   [XMACC] as [Multi Acct Assgt_XMACC], 
+//   [VBELN_ST] as [Delivery_VBELN_ST], 
+//   [VBELP_ST] as [Item_VBELP_ST], 
+//   [ET_UPD] as [SLPU_ET_UPD], 
+//   [QTY_DIFF] as [Quantity_QTY_DIFF]
+FROM
+[lib://QlikView_Prod/10_QVDs/10_Common\EKBE.qvd]
+(qvd)
+WHERE BEWTP = 'E'
+AND YEAR(BUDAT) >= year(today())-4
+;
+
+
+// I use the plant as a proxy to find the ET-relevant materials in purchasing (plants starting with 5).
+Map_PO_ET_Relevant:
+mapping LOAD
+    %Material_ID,
+    1
+Resident EKBE1
+WHERE WildMatch(%Plant_ID, '5*');
+
+// I add the company, vendor and creation date from the purchase order header (EKKO).
+EKKO:
+LEFT JOIN (EKBE1)
+LOAD 
+	 EBELN as %PurchaseOrder_ID, 
+     BUKRS AS %Company_ID, 
+//     BSTYP, 
+//     BSART, 
+//     BSAKZ, 
+//     LOEKZ, 
+//     STATU, 
+    AEDAT as PurchaseOrderCreatedOnDate, 
+//     ERNAM, 
+//     PINCR, 
+//     LPONR, 
+     LIFNR AS %Vendor_ID, 
+//     SPRAS, 
+//     ZTERM, 
+//     ZBD1T, 
+//     ZBD2T, 
+//     ZBD3T, 
+//     ZBD1P, 
+//     ZBD2P, 
+//     EKORG, 
+//     EKGRP, 
+//     WAERS, 
+//     WKURS, 
+//     KUFIX, 
+//     BEDAT, 
+//     KDATB, 
+//     KDATE, 
+//     ANGDT, 
+//     ANGNR, 
+//     IHRAN, 
+//     IHREZ, 
+//     VERKF, 
+//     TELF1, 
+//     LLIEF, 
+//     KONNR, 
+//     WEAKT, 
+//     RESWK, 
+//     INCO1, 
+//     INCO2, 
+//     KTWRT, 
+//     SUBMI, 
+//     KNUMV, 
+//     KALSM, 
+//     STAFO, 
+//     LIFRE, 
+     EXNUM 
+//     UNSEZ, 
+//     UPINC, 
+//     STAKO, 
+//     LANDS, 
+//     LPHIS, 
+//     ADRNR, 
+//     STCEG_L, 
+//     STCEG, 
+//     MEMORY, 
+//     PROCSTAT
+FROM
+[lib://QlikView_Prod/10_QVDs/10_Common/EKKO.qvd]
+(qvd);
+
+
+// I add the SD (sales) status per material and company (Sanja and Pascal asked for it).
+EKBE:
+Load
+	*,
+    applymap('Map_SD_Status', %Material_ID & [%Company_ID] , 'No Match' ) as SD_Status
+resident EKBE1;
+
+DROP TABLE EKBE1;
+
+
+// I keep the foreign trade data of the purchase orders (EIPO), such as commodity code and country of origin.
+EIPO:
+LEFT KEEP(EKBE)
+LOAD 
+//   [MANDT] as [Client_MANDT], 
+//   [PSTYV] as [Item category_PSTYV], 
+//   [POSAR] as [Item type_POSAR], 
+//   [EXART] as [BusTransactType_EXART], 
+   [STAWN] as [Commodity Code_STAWN from PO], 
+   [HERKR] as [Reg. of origin_HERKR], 
+   [GRWRT] as [Statist.value_GRWRT], 
+   [HERKL] as [Country of origin_HERKL], 
+//   [TEXT1] as [Description_TEXT1], 
+//   [TEXT2] as [Description_TEXT2], 
+//   [TEXT3] as [Description_TEXT3], 
+//   [VORPA] as [PrevDocType_VORPA], 
+   [EXNUM], 
+//   [STEUC] as [Control code_STEUC], 
+   [COIMP] as [Import Code - Commodity Code_COIMP], 
+//   [HERSE] as [Manufact. no._HERSE], 
+//   [COADI] as [Antidumping_COADI], 
+   [VERLD] as [Dispatch country_VERLD], 
+//   [CASNR] as [CAS no.(pharm.)_CASNR], 
+//   [COPHA] as [Pharmaceu.prod._COPHA], 
+//   [PREFA] as [Preference type_PREFA], 
+//   [EXPRF] as [Procedure_EXPRF], 
+//   [COKON] as [Customs quota_COKON], 
+//   [KTNUM] as [Ceiling number_KTNUM], 
+//   [MOGRU] as [CAP prod. group_MOGRU], 
+//   [PLNUM] as [Ceiling number_PLNUM], 
+   [EXPOS] as [Item_EXPOS],
+   [EXPOS] AS  [Purchase Order Item] // I assume these align with the purchase order item, but I am not sure.
+//   [NACAR] as [Verif.type_NACAR], 
+//   [BEHOE] as [Iss.authority_BEHOE], 
+//   [SEGAL] as [Excl./Incl._SEGAL], 
+//   [PRONU] as [Invoice number_PRONU], 
+//   [PRODA] as [Invoice date_PRODA], 
+//   [VORDA] as [Date prel.doc._VORDA], 
+//   [VORNU] as [Prel.doc. no._VORNU], 
+//   [KENNU] as [Cust.off./ID no_KENNU], 
+//   [VOISO] as [ISO code_VOISO], 
+//   [PREFPACOD] as [Preference code_PREFPACOD], 
+//   [PREFN] as [Pref.doc. no._PREFN], 
+//   [PREDU] as [Date_PREDU], 
+//   [PRISO] as [ISO code_PRISO], 
+//   [PRHOE] as [Iss.authority_PRHOE], 
+//   [PRUEL] as [Validity date_PRUEL], 
+//   [NACNU] as [Verificat. no._NACNU], 
+//   [NACDA] as [Date_NACDA], 
+//   [NAISO] as [ISO code_NAISO], 
+//   [NAHOE] as [Iss.authority_NAHOE], 
+//   [NAUEL] as [Validity period_NAUEL], 
+//   [EXDAR] as [Export document_EXDAR], 
+//   [EXDAA] as [Exp.decl._EXDAA], 
+//   [EXDAB] as [ExportDecl.ValidTo_EXDAB], 
+//   [EXDTA] as [T doc. type_EXDTA], 
+//   [EXDT2] as [T document no._EXDT2], 
+//   [EXDTB] as [T doc.-NextPage_EXDTB], 
+//   [EXDPA] as [Pref.type_EXDPA], 
+//   [EXPRE] as [Pref.doc. no._EXPRE], 
+//   [EXDT5] as [T5 document no._EXDT5], 
+//   [EIOKW] as [Complete_EIOKW], 
+//   [AUSOK] as [Correct data_AUSOK], 
+//   [MOWNR] as [EU prod.list no._MOWNR], 
+//   [GPNUM] as [PRODCOM no._GPNUM], 
+//   [WZOLL] as [Customs value_WZOLL], 
+//   [HANLD] as [Trading country_HANLD], 
+//   [NACA2] as [Verif.type_NACA2], 
+//   [NACN2] as [Verificat. no._NACN2], 
+//   [NACD2] as [Date_NACD2], 
+//   [NAIS2] as [ISO code_NAIS2], 
+//   [NAHO2] as [Iss.authority_NAHO2], 
+//   [NAUE2] as [Validity period_NAUE2], 
+//   [NACA3] as [Verif.type_NACA3], 
+//   [NACN3] as [Verificat. no._NACN3], 
+//   [NACD3] as [Date_NACD3], 
+//   [NAIS3] as [ISO code_NAIS3], 
+//   [NAHO3] as [Iss.authority_NAHO3], 
+//   [NAUE3] as [Validity period_NAUE3], 
+//   [NACA4] as [Verif.type_NACA4], 
+//   [NACN4] as [Verificat. no._NACN4], 
+//   [NACD4] as [Date_NACD4], 
+//   [NAIS4] as [ISO code_NAIS4], 
+//   [NAHO4] as [Iss.authority_NAHO4], 
+//   [NAUE4] as [Validity period_NAUE4], 
+//   [NACA5] as [Verif.type_NACA5], 
+//   [NACN5] as [Verificat. no._NACN5], 
+//   [NACD5] as [Date_NACD5], 
+//   [NAIS5] as [ISO code_NAIS5], 
+//   [NAHO5] as [Iss.authority_NAHO5], 
+//   [NAUE5] as [Validity period_NAUE5], 
+//   [COBLD] as [Code DestinCtry_COBLD], 
+//   [EIOKA] as [EDI customs_EIOKA], 
+//   [GBNUM] as [Cu.decl.list-No_GBNUM], 
+//   [RGNNR] as [Reg.no._RGNNR], 
+//   [PRENC] as [Exemption cert._PRENC], 
+//   [PRENO] as [Exempt.cert.no._PRENO], 
+//   [PREND] as [Iss.date of crt_PREND] 
+FROM
+[lib://QlikView_Prod/10_QVDs/05_ETL/EIPO.qvd]
+(qvd);
+
+
+
+
+// I add the purchase order items (EKPO).
+EKPO:
+LEFT JOIN (EKBE)
+// I take the unit (MEINS) from EKPO as the quantity type.
+LOAD
+    EBELN as %PurchaseOrder_ID,
+    [EBELP] as [Purchase Order Item],
+//     CKEY,
+//     LOEKZ,
+//     STATU,
+//     AEDAT,
+//     TXZ01,
+//     MATNR,
+//     EMATN,
+//     BUKRS,
+//     WERKS,
+//     LGORT,
+//     BEDNR,
+//     MATKL,
+//     INFNR,
+//     IDNLF,
+//     KTMNG,
+//     MENGE,
+    MEINS as PO_UoM
+    //,
+//     BPRME,
+//     BPUMZ,
+//     BPUMN,
+//     UMREZ,
+//     UMREN,
+//     NETPR,
+//     PEINH,
+//     NETWR,
+//     BRTWR,
+//     AGDAT,
+//     WEBAZ,
+//     MWSKZ,
+//     INSMK,
+//     SPINF,
+//     PRSDR,
+//     SCHPR,
+//     MAHNZ,
+//     MAHN1,
+//     MAHN2,
+//     MAHN3,
+//     UEBTO,
+//     UEBTK,
+//     UNTTO,
+//     BWTAR,
+//     BWTTY,
+//     ABSKZ,
+//     AGMEM,
+//     ELIKZ,
+//     EREKZ,
+//     PSTYP,
+//     KNTTP,
+//     KZVBR,
+//     VRTKZ,
+//     TWRKZ,
+//     WEPOS,
+//     WEUNB,
+//     REPOS,
+//     WEBRE,
+//     KZABS,
+//     LABNR,
+//     KONNR,
+//     KTPNR,
+//     NOTKZ,
+//     LMEIN,
+//     EVERS,
+//     ZWERT,
+//     NAVNW,
+//     ABMNG,
+//     PRDAT,
+//     BSTYP,
+//     EFFWR,
+//     XOBLR,
+//     KUNNR,
+//     ADRNR,
+//     SKTOF,
+//     STAFO,
+//     PLIFZ,
+//     NTGEW,
+//     GEWEI,
+//     TXJCD,
+//     ETDRK,
+//     SOBKZ,
+//     ARSNR,
+//     ARSPS,
+//     BSTAE,
+//     KO_PRCTR,
+//     MEPRF,
+//     BRGEW,
+//     VOLEH,
+//     INCO1,
+//     INCO2,
+//     PACKNO,
+//     FPLNR,
+//     STAPO,
+//     LEWED,
+//     EMLIF,
+//     LBLKZ,
+//     SATNR,
+//     KANBA,
+//     ADRN2,
+//     CUOBJ,
+//     XERSY,
+//     DRDAT,
+//     DRUHR,
+//     DRUNR,
+//     AKTNR,
+//     ABELP,
+//     EBONF,
+//     ANFNR,
+//     ANFPS,
+//     KZKFG,
+//     USEQU,
+//     UMSOK,
+//     BANFN,
+//     BNFPO,
+//     MTART,
+//     KZWI1,
+//     KZWI3,
+//     MFZHI,
+//     FFZHI,
+//     RETPO,
+//     LFRET,
+//     MFRGR,
+//     ABUEB,
+//     NLABD,
+//     NFABD,
+//     KZBWS,
+//     BONBA,
+//     FABKZ,
+//     MPROF,
+//     EGLKZ,
+//     KZTLF,
+//     RDPRF,
+//     CHG_SRV,
+//     MFRPN,
+//     MFRNR,
+//     AFNAM,
+//     TZONRC,
+//     LEBRE,
+//     BERID,
+//     CCOMP,
+//     RESLO,
+//     WEORA,
+//     AFPNR,
+//     AUDAT,
+//     ANGNR,
+//     AESZN,
+//     ZEINR,
+//     ZEIKTO,
+//     ZTKNUM
+FROM [lib://QlikView_Prod/10_QVDs/10_Common/EKPO.qvd]
+(qvd);
+
+// I load the material dimension and add the ET flags, the HTS codes per purchasing org,
+// the last PO / SO / invoice and the most common HTS code.
+Material_TMP:
+//LEFT KEEP(EKBE)
+LOAD 
+	 %Material_ID, 
+     Material_Nr, 
+     [Material Name Classification], 
+     [Material Characteristics], 
+     [Brand Name], 
+     [Grade Code], 
+     [TH (mm)], 
+     [Density (g/cm3)], 
+     [Product Standard], 
+     [Standard roll size], 
+     [Production plant 2], 
+     [Production plant 3], 
+     [Vendor / 3rd party], 
+     [Global Product Manager], 
+     [Customer SPEC], 
+     [Thermal Upgrade System], 
+     [Paper colour], 
+     Nitrogen, 
+     [Print variant], 
+     Texture, 
+     [Number of Plies], 
+     [Number of folds], 
+     [Air Permeability], 
+     [Laminate Structure], 
+     [POWER/DISSIPATION FACTOR], 
+     [Status info], 
+     [Product Category], 
+     [Grade Name], 
+     [Production plant 1], 
+     [Grade Code (external)], 
+     [Board machine], 
+     MATERIAL_D, 
+     MATERIAL_E, 
+     MATERIAL_F, 
+     MATERIAL_UKR, 
+     Material, 
+     [Material Text], 
+     %ProductHierarchy_ID_MasterData AS %ProductHierarchy_ID, 
+     Material_Type_SAP, 
+     [Material Group], 
+     [Material Type], 
+     [Materialgroup 1], 
+     [Materialgroup 2], 
+     [Materialgroup 2 EN], 
+     [Materialgroup 2 DE], 
+     [Materialgroup 3], 
+     [Material Name],
+     
+     // I add the ET relevance flags (purchasing, sales, both) and the HTS code per purchasing org.
+     if(applymap('Map_PO_ET_Relevant', [%Material_ID]) = 1, 1, 0) as ET_PurchasingMaterial_Present_Flag,
+     if(applymap('Map_SD_ET_Relevant', [%Material_ID]) = 1, 1, 0) as ET_SalesMaterial_Present_Flag,
+     if(if(applymap('Map_PO_ET_Relevant', [%Material_ID]) = 1, 1, 0) = 1 or if(applymap('Map_SD_ET_Relevant', [%Material_ID]) = 1, 1, 0) = 1, 1, 0) as ET_Relavent_Flag,
+     applymap('Map_Scheme_and_Material_to_HTS', applymap('Map_porg_to_scheme','5610') & %Material_ID, null()) as HTS_5610,
+	 applymap('Map_Scheme_and_Material_to_HTS', applymap('Map_porg_to_scheme','5810') & %Material_ID, null()) as HTS_5810,
+     applymap('Map_Scheme_and_Material_to_HTS', applymap('Map_porg_to_scheme','5210') & %Material_ID, null()) as HTS_5210,
+	applymap('Map_Scheme_and_Material_to_HTS', applymap('Map_porg_to_scheme','5510') & %Material_ID, null()) as HTS_5510,
+	applymap('Map_Scheme_and_Material_to_HTS', applymap('Map_porg_to_scheme','5D10') & %Material_ID, null()) as HTS_5D10,
+	applymap('Map_Scheme_and_Material_to_HTS', applymap('Map_porg_to_scheme','5G10') & %Material_ID, null()) as HTS_5G10,
+    applymap('Map_Scheme_and_Material_to_Remark', applymap('Map_porg_to_scheme','5G10') & %Material_ID, null()) as MaxRemark,
+    ApplyMap(
+    'Map_Material_to_Last_SO_Date',
+    %Material_ID,
+    Null()
+) as Last_SO_Date,
+
+
+ApplyMap(
+    'Map_Material_to_Last_SO',
+    %Material_ID,
+    Null()
+) as Last_SO,
+ApplyMap(
+    'Map_Material_to_Last_PO_Date',
+    %Material_ID,
+    Null()
+) as Last_PO_Date,
+date(RangeMax(
+    ApplyMap('Map_Material_to_Last_SO_Date', %Material_ID, Null()),
+    ApplyMap('Map_Material_to_Last_PO_Date', %Material_ID, Null())
+), 'YYYY-MM-DD') as Last_Material_Use_Date,
+
+ApplyMap(
+    'Map_Material_to_Last_PO',
+    %Material_ID,
+    Null()
+) as Last_PO,
+applymap('Map_lastchange_MARITC',%Material_ID, null()) as DateLastChangedMARITC,
+ApplyMap('Map_Material_to_Last_Invoice', %Material_ID, Null()) as Last_Invoice,
+ApplyMap('Map_Material_to_Last_Invoice_Date', %Material_ID, Null()) as Last_Invoice_Date,
+
+// I find the most common HTS code per material across the 6 purchasing orgs.
+    Pick(
+        Match(
+
+            // I find the highest occurrence count.
+            RangeMax(
+
+                // I count how many orgs share the 5610 code.
+                If(
+                    IsNull(ApplyMap('Map_Scheme_and_Material_to_HTS',
+                        ApplyMap('Map_porg_to_scheme','5610') & %Material_ID, Null())),
+                    0,
+                    1
+                    + If(
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5610') & %Material_ID, Null())
+                        =
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5810') & %Material_ID, Null()),
+                        1,0
+                    )
+                    + If(
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5610') & %Material_ID, Null())
+                        =
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5210') & %Material_ID, Null()),
+                        1,0
+                    )
+                    + If(
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5610') & %Material_ID, Null())
+                        =
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5510') & %Material_ID, Null()),
+                        1,0
+                    )
+                    + If(
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5610') & %Material_ID, Null())
+                        =
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5D10') & %Material_ID, Null()),
+                        1,0
+                    )
+                    + If(
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5610') & %Material_ID, Null())
+                        =
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5G10') & %Material_ID, Null()),
+                        1,0
+                    )
+                ),
+
+                // I count how many orgs share the 5810 code.
+                If(
+                    IsNull(ApplyMap('Map_Scheme_and_Material_to_HTS',
+                        ApplyMap('Map_porg_to_scheme','5810') & %Material_ID, Null())),
+                    0,
+                    1
+                    + If(
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5810') & %Material_ID, Null())
+                        =
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5610') & %Material_ID, Null()),
+                        1,0
+                    )
+                    + If(
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5810') & %Material_ID, Null())
+                        =
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5210') & %Material_ID, Null()),
+                        1,0
+                    )
+                    + If(
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5810') & %Material_ID, Null())
+                        =
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5510') & %Material_ID, Null()),
+                        1,0
+                    )
+                    + If(
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5810') & %Material_ID, Null())
+                        =
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5D10') & %Material_ID, Null()),
+                        1,0
+                    )
+                    + If(
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5810') & %Material_ID, Null())
+                        =
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5G10') & %Material_ID, Null()),
+                        1,0
+                    )
+                ),
+
+                // I count how many orgs share the 5210 code.
+                If(
+                    IsNull(ApplyMap('Map_Scheme_and_Material_to_HTS',
+                        ApplyMap('Map_porg_to_scheme','5210') & %Material_ID, Null())),
+                    0,
+                    1
+                    + If(
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5210') & %Material_ID, Null())
+                        =
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5610') & %Material_ID, Null()),
+                        1,0
+                    )
+                    + If(
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5210') & %Material_ID, Null())
+                        =
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5810') & %Material_ID, Null()),
+                        1,0
+                    )
+                    + If(
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5210') & %Material_ID, Null())
+                        =
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5510') & %Material_ID, Null()),
+                        1,0
+                    )
+                    + If(
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5210') & %Material_ID, Null())
+                        =
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5D10') & %Material_ID, Null()),
+                        1,0
+                    )
+                    + If(
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5210') & %Material_ID, Null())
+                        =
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5G10') & %Material_ID, Null()),
+                        1,0
+                    )
+                ),
+
+                // I count how many orgs share the 5510 code.
+                If(
+                    IsNull(ApplyMap('Map_Scheme_and_Material_to_HTS',
+                        ApplyMap('Map_porg_to_scheme','5510') & %Material_ID, Null())),
+                    0,
+                    1
+                    + If(
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5510') & %Material_ID, Null())
+                        =
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5610') & %Material_ID, Null()),
+                        1,0
+                    )
+                    + If(
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5510') & %Material_ID, Null())
+                        =
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5810') & %Material_ID, Null()),
+                        1,0
+                    )
+                    + If(
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5510') & %Material_ID, Null())
+                        =
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5210') & %Material_ID, Null()),
+                        1,0
+                    )
+                    + If(
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5510') & %Material_ID, Null())
+                        =
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5D10') & %Material_ID, Null()),
+                        1,0
+                    )
+                    + If(
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5510') & %Material_ID, Null())
+                        =
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5G10') & %Material_ID, Null()),
+                        1,0
+                    )
+                ),
+
+                // I count how many orgs share the 5D10 code.
+                If(
+                    IsNull(ApplyMap('Map_Scheme_and_Material_to_HTS',
+                        ApplyMap('Map_porg_to_scheme','5D10') & %Material_ID, Null())),
+                    0,
+                    1
+                    + If(
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5D10') & %Material_ID, Null())
+                        =
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5610') & %Material_ID, Null()),
+                        1,0
+                    )
+                    + If(
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5D10') & %Material_ID, Null())
+                        =
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5810') & %Material_ID, Null()),
+                        1,0
+                    )
+                    + If(
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5D10') & %Material_ID, Null())
+                        =
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5210') & %Material_ID, Null()),
+                        1,0
+                    )
+                    + If(
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5D10') & %Material_ID, Null())
+                        =
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5510') & %Material_ID, Null()),
+                        1,0
+                    )
+                    + If(
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5D10') & %Material_ID, Null())
+                        =
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5G10') & %Material_ID, Null()),
+                        1,0
+                    )
+                ),
+
+                // I count how many orgs share the 5G10 code.
+                If(
+                    IsNull(ApplyMap('Map_Scheme_and_Material_to_HTS',
+                        ApplyMap('Map_porg_to_scheme','5G10') & %Material_ID, Null())),
+                    0,
+                    1
+                    + If(
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5G10') & %Material_ID, Null())
+                        =
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5610') & %Material_ID, Null()),
+                        1,0
+                    )
+                    + If(
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5G10') & %Material_ID, Null())
+                        =
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5810') & %Material_ID, Null()),
+                        1,0
+                    )
+                    + If(
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5G10') & %Material_ID, Null())
+                        =
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5210') & %Material_ID, Null()),
+                        1,0
+                    )
+                    + If(
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5G10') & %Material_ID, Null())
+                        =
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5510') & %Material_ID, Null()),
+                        1,0
+                    )
+                    + If(
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5G10') & %Material_ID, Null())
+                        =
+                        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5D10') & %Material_ID, Null()),
+                        1,0
+                    )
+                )
+            ),
+
+            // I repeat the counts here so Match() can identify
+            // which candidate had the maximum count.
+
+            If(IsNull(ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5610') & %Material_ID,Null())),0,
+                1
+                + If(ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5610') & %Material_ID,Null()) =
+                     ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5810') & %Material_ID,Null()),1,0)
+                + If(ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5610') & %Material_ID,Null()) =
+                     ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5210') & %Material_ID,Null()),1,0)
+                + If(ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5610') & %Material_ID,Null()) =
+                     ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5510') & %Material_ID,Null()),1,0)
+                + If(ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5610') & %Material_ID,Null()) =
+                     ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5D10') & %Material_ID,Null()),1,0)
+                + If(ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5610') & %Material_ID,Null()) =
+                     ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5G10') & %Material_ID,Null()),1,0)
+            ),
+
+            If(IsNull(ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5810') & %Material_ID,Null())),0,
+                1
+                + If(ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5810') & %Material_ID,Null()) =
+                     ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5610') & %Material_ID,Null()),1,0)
+                + If(ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5810') & %Material_ID,Null()) =
+                     ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5210') & %Material_ID,Null()),1,0)
+                + If(ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5810') & %Material_ID,Null()) =
+                     ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5510') & %Material_ID,Null()),1,0)
+                + If(ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5810') & %Material_ID,Null()) =
+                     ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5D10') & %Material_ID,Null()),1,0)
+                + If(ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5810') & %Material_ID,Null()) =
+                     ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5G10') & %Material_ID,Null()),1,0)
+            ),
+
+            If(IsNull(ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5210') & %Material_ID,Null())),0,
+                1
+                + If(ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5210') & %Material_ID,Null()) =
+                     ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5610') & %Material_ID,Null()),1,0)
+                + If(ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5210') & %Material_ID,Null()) =
+                     ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5810') & %Material_ID,Null()),1,0)
+                + If(ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5210') & %Material_ID,Null()) =
+                     ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5510') & %Material_ID,Null()),1,0)
+                + If(ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5210') & %Material_ID,Null()) =
+                     ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5D10') & %Material_ID,Null()),1,0)
+                + If(ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5210') & %Material_ID,Null()) =
+                     ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5G10') & %Material_ID,Null()),1,0)
+            ),
+
+            If(IsNull(ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5510') & %Material_ID,Null())),0,
+                1
+                + If(ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5510') & %Material_ID,Null()) =
+                     ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5610') & %Material_ID,Null()),1,0)
+                + If(ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5510') & %Material_ID,Null()) =
+                     ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5810') & %Material_ID,Null()),1,0)
+                + If(ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5510') & %Material_ID,Null()) =
+                     ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5210') & %Material_ID,Null()),1,0)
+                + If(ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5510') & %Material_ID,Null()) =
+                     ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5D10') & %Material_ID,Null()),1,0)
+                + If(ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5510') & %Material_ID,Null()) =
+                     ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5G10') & %Material_ID,Null()),1,0)
+            ),
+
+            If(IsNull(ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5D10') & %Material_ID,Null())),0,
+                1
+                + If(ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5D10') & %Material_ID,Null()) =
+                     ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5610') & %Material_ID,Null()),1,0)
+                + If(ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5D10') & %Material_ID,Null()) =
+                     ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5810') & %Material_ID,Null()),1,0)
+                + If(ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5D10') & %Material_ID,Null()) =
+                     ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5210') & %Material_ID,Null()),1,0)
+                + If(ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5D10') & %Material_ID,Null()) =
+                     ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5510') & %Material_ID,Null()),1,0)
+                + If(ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5D10') & %Material_ID,Null()) =
+                     ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5G10') & %Material_ID,Null()),1,0)
+            ),
+
+            If(IsNull(ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5G10') & %Material_ID,Null())),0,
+                1
+                + If(ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5G10') & %Material_ID,Null()) =
+                     ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5610') & %Material_ID,Null()),1,0)
+                + If(ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5G10') & %Material_ID,Null()) =
+                     ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5810') & %Material_ID,Null()),1,0)
+                + If(ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5G10') & %Material_ID,Null()) =
+                     ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5210') & %Material_ID,Null()),1,0)
+                + If(ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5G10') & %Material_ID,Null()) =
+                     ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5510') & %Material_ID,Null()),1,0)
+                + If(ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5G10') & %Material_ID,Null()) =
+                     ApplyMap('Map_Scheme_and_Material_to_HTS',ApplyMap('Map_porg_to_scheme','5D10') & %Material_ID,Null()),1,0)
+            )
+        ),
+
+        // I return the actual HTS code that belongs to the winning count.
+        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5610') & %Material_ID, Null()),
+        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5810') & %Material_ID, Null()),
+        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5210') & %Material_ID, Null()),
+        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5510') & %Material_ID, Null()),
+        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5D10') & %Material_ID, Null()),
+        ApplyMap('Map_Scheme_and_Material_to_HTS', ApplyMap('Map_porg_to_scheme','5G10') & %Material_ID, Null())
+
+    ) as HTS_Highest_Count_Code
+FROM
+[lib://QlikView_Prod/10_QVDs/20_ETBA\99_Dimensional_Model\03_Dimensions\Material.qvd]
+(qvd);
+
+
+// I flag the materials whose HTS codes differ between purchasing orgs on the first 6 digits.
+Material:
+NoConcatenate
+load *,
+	If(
+    (
+        (Len(Trim(HTS_5210)) > 0 and Len(Trim(HTS_5510)) > 0
+            and Left(Trim(HTS_5210), 6) <> Left(Trim(HTS_5510), 6))
+        or
+        (Len(Trim(HTS_5210)) > 0 and Len(Trim(HTS_5610)) > 0
+            and Left(Trim(HTS_5210), 6) <> Left(Trim(HTS_5610), 6))
+        or
+        (Len(Trim(HTS_5210)) > 0 and Len(Trim(HTS_5810)) > 0
+            and Left(Trim(HTS_5210), 6) <> Left(Trim(HTS_5810), 6))
+        or
+        (Len(Trim(HTS_5210)) > 0 and Len(Trim(HTS_5D10)) > 0
+            and Left(Trim(HTS_5210), 6) <> Left(Trim(HTS_5D10), 6))
+        or
+        (Len(Trim(HTS_5210)) > 0 and Len(Trim(HTS_5G10)) > 0
+            and Left(Trim(HTS_5210), 6) <> Left(Trim(HTS_5G10), 6))
+
+        or
+        (Len(Trim(HTS_5510)) > 0 and Len(Trim(HTS_5610)) > 0
+            and Left(Trim(HTS_5510), 6) <> Left(Trim(HTS_5610), 6))
+        or
+        (Len(Trim(HTS_5510)) > 0 and Len(Trim(HTS_5810)) > 0
+            and Left(Trim(HTS_5510), 6) <> Left(Trim(HTS_5810), 6))
+        or
+        (Len(Trim(HTS_5510)) > 0 and Len(Trim(HTS_5D10)) > 0
+            and Left(Trim(HTS_5510), 6) <> Left(Trim(HTS_5D10), 6))
+        or
+        (Len(Trim(HTS_5510)) > 0 and Len(Trim(HTS_5G10)) > 0
+            and Left(Trim(HTS_5510), 6) <> Left(Trim(HTS_5G10), 6))
+
+        or
+        (Len(Trim(HTS_5610)) > 0 and Len(Trim(HTS_5810)) > 0
+            and Left(Trim(HTS_5610), 6) <> Left(Trim(HTS_5810), 6))
+        or
+        (Len(Trim(HTS_5610)) > 0 and Len(Trim(HTS_5D10)) > 0
+            and Left(Trim(HTS_5610), 6) <> Left(Trim(HTS_5D10), 6))
+        or
+        (Len(Trim(HTS_5610)) > 0 and Len(Trim(HTS_5G10)) > 0
+            and Left(Trim(HTS_5610), 6) <> Left(Trim(HTS_5G10), 6))
+
+        or
+        (Len(Trim(HTS_5810)) > 0 and Len(Trim(HTS_5D10)) > 0
+            and Left(Trim(HTS_5810), 6) <> Left(Trim(HTS_5D10), 6))
+        or
+        (Len(Trim(HTS_5810)) > 0 and Len(Trim(HTS_5G10)) > 0
+            and Left(Trim(HTS_5810), 6) <> Left(Trim(HTS_5G10), 6))
+
+        or
+        (Len(Trim(HTS_5D10)) > 0 and Len(Trim(HTS_5G10)) > 0
+            and Left(Trim(HTS_5D10), 6) <> Left(Trim(HTS_5G10), 6))
+    ),
+    1,
+    0
+) as HTS_Mismatch_Flag
+
+resident Material_TMP;
+
+drop table Material_TMP;
+
+// I keep the product hierarchy of the loaded materials.
+[Product Hierarchy]:
+LEFT KEEP (Material)
+LOAD %ProductHierarchy_ID, 
+     Product_Hierarchy_Name1, 
+     Product_Hierarchy_Name2, 
+     Product_Hierarchy_Name3, 
+     Product_Hierarchy_Name4, 
+     Product_Hierarchy_Name5, 
+     Path, 
+     Product_Hierarchy_Parent, 
+     Product_Hierarchy_Name, 
+     Flag_OldPH, 
+     [PH1 ID], 
+     [PH1 Text], 
+     [PH2 ID], 
+     [PH2 Text], 
+     [PH3 ID], 
+     [PH3 Text], 
+     [PH4 ID], 
+     [PH4 Text], 
+     [PH5 ID], 
+     [PH5 Text]
+FROM
+[lib://QlikView_Prod/10_QVDs/20_ETBA\99_Dimensional_Model\03_Dimensions\Product_Hierarchy.qvd]
+(qvd);
+
+// I keep the plant data of the materials (MARC), including the commodity code and country of origin from the material master.
+MARC:
+LEFT KEEP(EKBE)
+LOAD 
+//   [MANDT] as [Client_MANDT], 
+   [MATNR] as %Material_ID, 
+   [WERKS] as %Plant_ID, 
+//   [ATPKZ] as [Replacemt part_ATPKZ], 
+//   [MTVFP] as [Avail. check_MTVFP], 
+//   [XCHPF] as [BatchManagement_XCHPF], 
+//   [XCHAR] as [Batches_XCHAR], 
+//   [PRCTR] as [Profit Center_PRCTR], 
+//   [PREFE] as [Preference_PREFE], 
+//   [MFRGR] as [Mat.freight grp_MFRGR], 
+//   [SERNP] as [SerialNoProfile_SERNP], 
+//   [PERIV] as [Fi.Year Variant_PERIV], 
+//   [EKGRP] as [Purch. Group_EKGRP], 
+//   [PLNTY] as [Task List Type_PLNTY], 
+//   [PLNNR] as [Group_PLNNR], 
+//   [STLAN] as [Usage_STLAN], 
+//   [STLAL] as [Alternative_STLAL], 
+//   [OTYPE] as [Object Type_OTYPE], 
+//   [PLIFZ] as [Pl. Deliv. Time_PLIFZ], 
+//   [BEARZ] as [Processing time_BEARZ], 
+//   [OBJID] as [Object ID_OBJID], 
+//   [AWSLS] as [Variance key_AWSLS], 
+//   [FEVOR] as [Prodn Superv._FEVOR], 
+//   [FHORI] as [SchedMargin key_FHORI], 
+//   [BWTTY] as [Valuation Cat._BWTTY], 
+//   [CUOBJ] as [Int. object no._CUOBJ], 
+//   [PLVAR] as [Plan Version_PLVAR], 
+//   [WEBAZ] as [GR Proc. Time_WEBAZ], 
+//   [DISPO] as [MRP Controller_DISPO], 
+//   [IUID_RELEVANT] as [IUID-Relevant_IUID_RELEVANT], 
+//   [MINBE] as [Reorder Point_MINBE], 
+//   [SCHGT] as [Bulk Material_SCHGT], 
+//   [KZKUP] as [Co-product_KZKUP], 
+  [STAWN] as [Commodity Code_STAWN from Material Master], 
+   [HERKR] as [Reg. of origin_HERKR from Material Master], 
+//   [PERKZ] as [Period Ind._PERKZ], 
+   [HERKL] as [Ctry of origin_HERKL from Material Master],
+//   [WZEIT] as [Total RL time_WZEIT], 
+//   [STEUC] as [Control code_STEUC], 
+//   [CASNR] as [CAS no.(pharm.)_CASNR], 
+//   [MOGRU] as [CAP prod. group_MOGRU], 
+//   [SFCPF] as [ProdProfile_SFCPF], 
+//   [BESKZ] as [Procurement_BESKZ], 
+//   [FXPRU] as [Fixed-Price Co-Prod._FXPRU], 
+//   [APOKZ] as [Relevant to APO_APOKZ], 
+   [MMSTA] as [P-S matl status_MMSTA]
+   ,LVORM as [Deletion flag_MARC_LVORM]
+//   [SBDKZ] as [Indiv./coll._SBDKZ], 
+//   [LFGJA] as [Year cur.period_LFGJA], 
+//   [LFMON] as [Current period_LFMON], 
+//   [BWSCL] as [Supply source_BWSCL], 
+//   [DISMM] as [MRP Type_DISMM], 
+//   [SERVG] as [Service level_SERVG], 
+//   [HERBL] as [State of manufac_HERBL], 
+//   [MAABC] as [ABC Indicator_MAABC], 
+//   [DISGR] as [MRP group_DISGR], 
+//   [DISPR] as [MRP profile_DISPR], 
+//   [LFRHY] as [Planning cycle_LFRHY], 
+//   [FXHOR] as [Plng time fence_FXHOR], 
+//   [DISLS] as [Lot size_DISLS], 
+//   [RDPRF] as [Rnding Profile_RDPRF], 
+//   [BSTRF] as [Rounding value_BSTRF], 
+//   [BSTMI] as [Min. Lot Size_BSTMI], 
+//   [BSTMA] as [Max. Lot Size_BSTMA], 
+//   [MABST] as [Max.stock level_MABST], 
+//   [TAKZT] as [Takt time_TAKZT], 
+//   [AUSSS] as [Assembly scrap_AUSSS], 
+//   [SOBSL] as [SpecProcurement_SOBSL], 
+//   [LGPRO] as [Prod.stor.loc._LGPRO], 
+//   [LGFSB] as [Stor. loc. EP_LGFSB], 
+//   [MRPPP] as [Plng calendar_MRPPP], 
+//   [EISBE] as [Safety Stock_EISBE], 
+//   [RWPRO] as [Coverage prof._RWPRO], 
+//   [SHZET] as [Safety time_SHZET], 
+//   [BSTFE] as [Fixed lot size_BSTFE], 
+//   [LOSFX] as [Ordering costs_LOSFX], 
+//   [LAGPR] as [Storage costs_LAGPR], 
+//   [LGRAD] as [Service level_LGRAD], 
+//   [VRBMT] as [Ref.matl: cons._VRBMT], 
+//   [VRBDT] as [Date to_VRBDT], 
+//   [VRBFK] as [Multiplier_VRBFK], 
+//   [SHPRO] as [ST per. profile_SHPRO], 
+//   [AHDIS] as [MRP dep. reqmts_AHDIS], 
+//   [AUTRU] as [Autom.reset_AUTRU], 
+//   [PSTAT] as [Maint. status_PSTAT], 
+//   [KZKFK] as [Corr. factors_KZKFK], 
+//   [SHFLG] as [Safety time ind_SHFLG], 
+//   [LOSGR] as [Cstg Lot Size_LOSGR], 
+//   [RGEKZ] as [Backflush_RGEKZ], 
+//   [KZECH] as [Enter batch_KZECH], 
+//   [EPRIO] as [Stock det. grp_EPRIO], 
+//   [KORDB] as [Source list_KORDB], 
+//   [VRVEZ] as [Setup time_VRVEZ], 
+//   [VBAMG] as [Base quantity_VBAMG], 
+//   [VBEAZ] as [Processing time_VBEAZ], 
+//   [LADGR] as [Loading Group_LADGR], 
+//   [MEGRU] as [UoM Group_MEGRU], 
+//   [MOWNR] as [EU prod.list no._MOWNR], 
+//   [GPNUM] as [PRODCOM no._GPNUM], 
+//   [PRENC] as [Exemption cert._PRENC], 
+//   [PRENO] as [Exempt.cert.no._PRENO], 
+//   [PREND] as [Iss.date of crt_PREND], 
+//   [SSQSS] as [QM Control Key_SSQSS], 
+//   [USEQU] as [Quota arr.usage_USEQU], 
+//   [FABKZ] as [JIT Indicator_FABKZ], 
+//   [LVORM] as [DF plant level_LVORM], 
+//   [DZEIT] as [InhseProdTime_DZEIT], 
+//   [KZBED] as [Reqmts grouping_KZBED], 
+//   [AUFTL] as [Splitting ind._AUFTL], 
+//   [MISKZ] as [Mixed MRP_MISKZ], 
+//   [GPMKZ] as [Rough-Cut Plng_GPMKZ], 
+//   [ALTSL] as [SelectionMethod_ALTSL], 
+//   [KAUSF] as [Component Scrap_KAUSF], 
+//   [SAUFT] as [Repetitive mfg_SAUFT], 
+//   [VINT1] as [Bwd cons. per._VINT1], 
+//   [VINT2] as [Fwd cons.period_VINT2], 
+//   [VRMOD] as [Consmption mode_VRMOD], 
+//   [KZKRI] as [Critical Part_KZKRI], 
+//   [RUEZT] as [Setup time_RUEZT], 
+//   [TRANZ] as [Interoperation_TRANZ], 
+//   [BASMG] as [Base quantity_BASMG], 
+//   [FRTME] as [Production unit_FRTME], 
+//   [KZPRO] as [Withd.fm.pr.bin_KZPRO], 
+//   [UEETK] as [Unlimited_UEETK], 
+//   [UEETO] as [Overdely tol._UEETO], 
+//   [UNETO] as [Underdely tol._UNETO], 
+//   [AUSME] as [Unit of issue_AUSME], 
+//   [TRAME] as [Stk in Transit_TRAME], 
+//   [UMLMC] as [Stock in Trans._UMLMC], 
+//   [KZDKZ] as [Doc. required_KZDKZ], 
+//   [INSMK] as [Post to insp. stk_INSMK], 
+//   [QMATV] as [Insp. setup_QMATV], 
+//   [QZGTP] as [CertificateType_QZGTP], 
+//   [EXPME] as [Comm. code unit_EXPME], 
+//   [MTVER] as [Exp/imp group_MTVER], 
+//   [KAUTB] as [Autom. PO_KAUTB], 
+//   [LZEIH] as [Time unit_LZEIH], 
+//   [MAXLZ] as [Max. stor. per._MAXLZ], 
+//   [KZAUS] as [Discontin. ind._KZAUS], 
+//   [AUSDT] as [Eff.-out date_AUSDT], 
+//   [NFMAT] as [Follow-Up Matl_NFMAT], 
+//   [IUID_TYPE] as [IUID Type_IUID_TYPE], 
+//   [COMPL] as [_COMPL], 
+//   [FPRFM] as [Dist.prof._FPRFM], 
+//   [ABCIN] as [CC phys. inv._ABCIN], 
+//   [UMRSL] as [Conv. Group_UMRSL], 
+//   [ABFAC] as [Air Buoy. Fact._ABFAC], 
+//   [BWESB] as [Val. GR Blocked Stck_BWESB], 
+//   [PRENE] as [Vendor decl._PRENE], 
+//   [PRENG] as [Vdr decl. date_PRENG], 
+//   [MMSTD] as [Valid from_MMSTD], 
+//   [QSSYS] as [Target QM sys._QSSYS], 
+//   [STDPD] as [Confble matl_STDPD], 
+//   [INDUS] as [Mat. category_INDUS], 
+//   [CONS_PROCG] as [Consign.Control_CONS_PROCG], 
+//   [GI_PR_TIME] as [GI Proc.Time_GI_PR_TIME], 
+//   [MULTIPLE_EKGRP] as [Across Purch.Group_MULTIPLE_EKGRP], 
+//   [XMCNG] as [Neg. stocks_XMCNG], 
+//   [CCFIX] as [CC ind. fixed_CCFIX], 
+//   [STRGR] as [Strategy group_STRGR], 
+//   [PRFRQ] as [Insp. interval_PRFRQ], 
+//   [VKUMC] as [Stk transfer SV_VKUMC], 
+//   [VKTRW] as [St.in trans./SP_VKTRW], 
+//   [GLGMG] as [Tied Empties_GLGMG], 
+//   [VKGLG] as [SlsVal.TiedEmpt_VKGLG], 
+//   [MCRUE] as [_MCRUE], 
+//   [DIBER] as [MRP area exists_DIBER], 
+//   [UCHKZ] as [OB Management_UCHKZ], 
+//   [KZDIE] as [MRPCtrllr=buyer_KZDIE], 
+//   [PFREI] as [Autom. fix. pl. ords_PFREI], 
+//   [SFEPR] as [REM profile_SFEPR], 
+//   [CUOBV] as [Int. object no._CUOBV], 
+//   [RESVP] as [Adjustmt period_RESVP], 
+//   [MDACH] as [Action control_MDACH], 
+//   [VSPVB] as [Proposed s.area_VSPVB], 
+//   [DPLFS] as [Fair share rule_DPLFS], 
+//   [DPLPU] as [Push distribution_DPLPU], 
+//   [DPLHO] as [Deploymnt hrzn_DPLHO], 
+//   [KZPSP] as [Cross-project_KZPSP], 
+//   [EISLO] as [Min SafetyStock_EISLO], 
+//   [SOBSK] as [SpecProcType_SOBSK], 
+//   [NCOST] as [Do Not Cost_NCOST], 
+//   [APLAL] as [Group Counter_APLAL], 
+//   [VERKZ] as [Version_VERKZ], 
+//   [FVIDK] as [Prod. Version_FVIDK], 
+//   [DPCBT] as [SU Btch Default Val._DPCBT], 
+//   [FFREI] as [Autom. release_FFREI], 
+//   [VZUSL] as [Surcharge %_VZUSL], 
+//   [SPROZ] as [Sample %_SPROZ], 
+//   [QUAZT] as [Quarantine_QUAZT], 
+//   [MPDAU] as [Mean insp. dur._MPDAU], 
+//   [KZPPV] as [Insp. plan ind._KZPPV], 
+//   [WSTGH] as [Active subst._WSTGH], 
+//   [NKMPR] as [Next inspection_NKMPR], 
+//   [LIZYK] as [_LIZYK], 
+//   [COPAM] as [Field name_COPAM], 
+//   [VRBWK] as [Ref.plant:cons._VRBWK], 
+//   [ITARK] as [Military goods_ITARK], 
+//   [QMATA] as [QM mat. auth._QMATA], 
+//   [UOMGR] as [UoM Group_UOMGR], 
+//   [PROFIL] as [Backfl.Profile_PROFIL], 
+//   [VERS_CSEG] as [Maint. Switch_VERS_CSEG], 
+//   [VERS_ACTIVE] as [Logistics Switch_VERS_ACTIVE], 
+//   [KZAGL] as [Smth prom. cons_KZAGL], 
+//   [LOGGR] as [Logistics group_LOGGR], 
+//   [MATGR] as [Mat. Grouping_MATGR], 
+//   [MINLS] as [Min. lot size_MINLS], 
+//   [MAXLS] as [Max. lot size_MAXLS], 
+//   [FIXLS] as [Fix. lot size_FIXLS], 
+//   [LTINC] as [Lot size incr._LTINC], 
+//   [CONVT] as [Conv. type_CONVT], 
+//   [OCMPF] as [Overall profile_OCMPF], 
+//   [ROTATION_DATE] as [Putaway/StkRmvl_ROTATION_DATE], 
+//   [UCMAT] as [OB ref. matrial_UCMAT], 
+//   [NF_FLAG] as [NF Metals_NF_FLAG], 
+//   [/SAPMP/TOLPRPL] as [% Tolerance Plus_/SAPMP/TOLPRPL], 
+//   [/SAPMP/TOLPRMI] as [% Tol. Minus_/SAPMP/TOLPRMI], 
+//   [/VSO/R_PKGRP] as [Packing Group_/VSO/R_PKGRP], 
+//   [/VSO/R_LANE_NUM] as [Picking Line_/VSO/R_LANE_NUM], 
+//   [/VSO/R_PAL_VEND] as [MatNo PKM VE_/VSO/R_PAL_VEND], 
+//   [/VSO/R_FORK_DIR] as [Pick PKM Length_/VSO/R_FORK_DIR], 
+//   [UID_IEA] as [Ext. Allocation_UID_IEA], 
+//   [REF_SCHEMA] as [Deter. Schema_REF_SCHEMA], 
+//   [MIN_TROC] as [Minimum Target Range_MIN_TROC], 
+//   [MAX_TROC] as [Maximum Target Range_MAX_TROC], 
+//   [TARGET_STOCK] as [Target Stock_TARGET_STOCK], 
+//   [ZZKLG] as [Pick.SLoc_ZZKLG], 
+//   [ZZCPE] as [Batch period_ZZCPE], 
+//   [ZZREF_KUNNR] as [Reference-Cust._ZZREF_KUNNR], 
+//   [ZZUSAGE_KEY] as [Usage_ZZUSAGE_KEY], 
+//   [ZZWIND] as [Plant Index_ZZWIND]
+
+FROM
+[lib://QlikView_Prod/10_QVDs/05_ETL\MARC.qvd]
+(qvd);
+
+// I keep the vendors of the purchase orders.
+Vendor:
+LEFT KEEP (EKBE)
+LOAD %Vendor_ID, 
+     Vendor, 
+     [Vendor - Name], 
+     [Vendor Nbr.], 
+     [Vendor Account Grp Code], 
+     [Vendor Actual QM sys.], 
+     [Vendor - City], 
+     %Country_ID, 
+     [Inter Company Flag]
+FROM
+[lib://QlikView_Prod/10_QVDs/20_ETBA\99_Dimensional_Model\03_Dimensions\Vendor.qvd]
+(qvd);
+
+// I keep the companies of the purchase orders.
+Company:
+LEFT KEEP (EKBE)
+LOAD [Company - Country], 
+     Company, 
+     [Company - Name], 
+     [Company - City], 
+     %Company_ID, 
+     [Company Number], 
+     [Company - Business Area]
+FROM
+[lib://QlikView_Prod/10_QVDs/20_ETBA\99_Dimensional_Model\03_Dimensions\Company.qvd]
+(qvd);
+
+// I keep the plants of the purchase orders.
+Plant:
+LEFT KEEP (EKBE)
+LOAD [Plant - Country], 
+     Plant, 
+     [Plant - Name], 
+     [Plant - City], 
+     %Plant_ID, 
+     [Plant Number]
+FROM
+[lib://QlikView_Prod/10_QVDs/20_ETBA\99_Dimensional_Model\03_Dimensions\Plant.qvd]
+(qvd);
+
+
+
+
+// I add basic MARA data: deletion flag, creator, creation date, type, dimensions, weights and FMAT/CMAT flags.
+Material2:
+LEFT KEEP (Material)
+LOAD
+    //VOLUM,
+    //MEINS,
+    //KUNNR,
+    MATNR as %Material_ID,
+    LVORM as [Deletion flag_MARA_LVORM],
+    ERNAM as MaterialCreatedBy,
+    date(ERSDA, 'YYYY-MM-DD') as MaterialCreatedOnDate,
+    MTART as MaterialType_MTART,
+    LAENG as MARA_Length,
+       BREIT as MARA_Width,
+       HOEHE as MARA_Height,
+       MEABM as MARA_UOM_LWH,
+       NTGEW as MARA_Net_Weight,
+       BRGEW as MARA_Gross_Weight,
+       //MATNR as %Material_ID,
+    IF(MTPOS_MARA='NORM',1,0) as Flag_FMAT,
+    IF(MTPOS_MARA='0002',1,0) as Flag_CMAT
+	/*AENAM,
+    DATAB,
+    
+    SPART,
+    BRGEW,
+    GEWEI,
+    NTGEW,
+    ERGEI,
+    
+    EAN11,
+    EANNR,
+    KOSCH,
+    MAGRV,
+    MATKL,
+    VOLEH,
+    XCHPF,
+    HOEHE,
+    BISMT,
+    BSTAT,
+    BEGRU,
+    LABOR,
+    NUMTP,
+    AEKLK,
+    AESZN,
+    ATTYP,
+    BEHVO,
+    BFLME,
+    BLANZ,
+    BLATT,
+    BMATN,
+    BREIT,
+    BSTME,
+    BWSCL,
+    BWVOR,
+    CADKZ,
+    CMETH,
+    COMPL,
+    CUOBF,
+    DISST,
+    EKWSL,
+    ENTAR,
+    ERGEW,
+    ERSDA,
+    ERVOE,
+    ERVOL,
+    ETIAG,
+    ETIAR,
+    ETIFO,
+    EXTWG,
+    FERTH,
+    FORMT,
+    FUELG,
+    GEWTO,
+    GROES,
+    IHIVI,
+    ILOOS,
+    INHAL,
+    INHBR,
+    INHME,
+    IPRKZ,
+    KZEFF,
+    KZGVH,
+    KZKFG,
+    KZKUP,
+    KZNFM,
+    KZREV,
+    KZUMW,
+    KZWSM,
+    LAEDA,
+    LAENG,
+    LIQDT,
+    LVORM,
+    MBRSH,
+    MEABM,
+    MFRNR,
+    MFRPN,
+    MHDHB,
+    MHDLP,
+    MHDRZ,
+    MLGUT,
+    MPROF,
+    MSTAE,
+    MSTAV,
+    MSTDE,
+    MSTDV,
+    MTPOS_MARA,
+    NORMT,
+    NRFHG,
+    PLGTP,
+    PMATA,
+    PRDHA,
+    PROFL,
+    PRZUS,
+    PSTAT,
+    QMPUR,
+    RAUBE,
+    RBNRM,
+    RDMHD,
+    SAISJ,
+    SAISO,
+    SAITY,
+    SATNR,
+    SERLV,
+    SPROF,
+    STFAK,
+    STOFF,
+    TAKLV,
+    TEMPB,
+    TRAGR,
+    VABME,
+    VHART,
+    VOLTO,
+    VPREH,
+    VPSTA,
+    WESCH,
+    WRKST,
+    XGCHP,
+    ZEIAR,
+    ZEIFO,
+    ZEINR,
+    ZEIVR,
+    ZAPPL,
+    ZMSEG,
+    ZPTEC,
+    ZPTYP,
+    ZSURF,
+    VTYPE,
+    "COLOR",
+    SIZE1,
+    SIZE2,
+    VARID,
+    "/BEV1/LULDEGRP",
+    "/BEV1/LULEINH",
+    MFRGR,
+    SERIAL,
+    "/DSD/SV_CNT_GRP",
+    "/DSD/SL_TOLTYP",
+    "/DSD/VC_GROUP",
+    RETDELC,
+    ZZPSPNR,
+    LOGLEV_RETO,
+    MCOND,
+    NSNID,
+    GTIN_VARIANT,
+    MSBOOKPARTNO,
+    "/SAPMP/ABMEIN",
+    "/SAPMP/SPBI",
+    "/SAPMP/TRAD",
+    HERKL,
+    "/VSO/R_BOT_IND",
+    "/VSO/R_KZGVH_IND",
+    "/VSO/R_PAL_IND",
+    "/VSO/R_STACK_IND",
+    "/VSO/R_STACK_NO",
+    "/VSO/R_TILT_IND",
+    "/VSO/R_TOP_IND",
+    "/VSO/R_NO_P_GVH",
+    "/VSO/R_PAL_B_HT",
+    IMATN,
+    PICNUM,
+    MAXL,
+    ZZLART,
+    MEDIUM,
+    PACKCODE,
+    DVERS,
+    CMREL,
+    WEORA,
+    "/BEV1/NESTRUCCAT",
+    GENNR,
+    RMATP,
+    HUTYP,
+    XGRDT,
+    "/SAPMP/AHO",
+    "/SAPMP/BRAD",
+    "/SAPMP/FBAK",
+    "/SAPMP/FBDK",
+    "/SAPMP/FBHK",
+    "/SAPMP/KADP",
+    "/SAPMP/KADU",
+    "/SAPMP/KEDU",
+    "/SAPMP/MIFRR",
+    "/SAPMP/RILI",
+    "/SAPMP/SPTR",
+    "/VSO/R_PAL_MIN_H",
+    "/VSO/R_PAL_OVR_D",
+    "/VSO/R_PAL_OVR_W",
+    "/VSO/R_QUAN_UNIT",
+    "/VSO/R_TOL_B_HT",
+    ADPROF,
+    ADSPC_SPC,
+    ALLOW_PMAT_IGNO,
+    BBTYP,
+    BRAND_ID,
+    CARE_CODE,
+    COLOR_ATINN,
+    CWQPROC,
+    CWQREL,
+    CWQTOLGR,
+    DG_PACK_STATUS,
+    DPCBT,
+    EVVAL,
+    FASHGRD,
+    FIBER_CODE1,
+    FIBER_CODE2,
+    FIBER_CODE3,
+    FIBER_CODE4,
+    FIBER_CODE5,
+    FIBER_PART1,
+    FIBER_PART2,
+    FIBER_PART3,
+    FIBER_PART4,
+    FIBER_PART5,
+    FREE_CHAR,
+    GDS_RELEVANT,
+    HAZMAT,
+    HNDLCODE,
+    HUTYP_DFLT,
+    IPMIPPRODUCT,
+    LOGUNIT,
+    MATFI,
+    MAXB,
+    MAXC,
+    MAXC_TOL,
+    MAXDIM_UOM,
+    MAXH,
+    OVLPN,
+    PILFERABLE,
+    PS_SMARTFORM,
+    QGRP,
+    QQTIME,
+    QQTIMEUOM,
+    SIZE1_ATINN,
+    SIZE2_ATINN,
+    SLED_BBD,
+    TARE_VAR,
+    VCHNR,
+    WHMATGR,
+    WHSTC*/
+FROM [lib://QlikView_Prod/10_QVDs/05_ETL/MARA.qvd]
+(qvd);
+
+// Calendar hierarchy: I build a calendar for the reference (posting) dates.
+
+// I get the date range that the calendar needs.
+// I would have to change the field name if it were not %Reference_Date.
+
+TEMP:
+LOAD  
+     Floor(Min(Fieldvalue('%Reference_Date',RecNo()))) as MinDate,  
+     Floor(Max(Fieldvalue('%Reference_Date',RecNo()))) as MaxDate  
+AUTOGENERATE FieldValueCount('%Reference_Date'); 
+       
+// I store the first and the last date in variables.
+LET vMinDate = peek('MinDate', 0, 'TEMP');
+LET vMaxDate = peek('MaxDate', 0, 'TEMP');
+
+DROP TABLE TEMP;
+
+// I generate one row per day between the first and the last date.
+DateIsland:
+LOAD
+	date($(vMinDate) + rowno() - 1) AS D,
+	year($(vMinDate) + rowno() - 1) AS Y,
+	month($(vMinDate) + rowno() - 1) AS M,
+	date(monthstart($(vMinDate) + rowno() - 1), 'MMM-YYYY') AS MY
+AUTOGENERATE 
+	vMaxDate - vMinDate + 1;
+	
+// I use the last date as 'today' for the flags.
+Let vToday = vMaxDate;
+
+// Now I build the calendar dimension.
+Calendar:
+LOAD
+	//D AS MyDate,
+	D AS %Reference_Date,
+
+// I add the basic date dimensions.
+	Y AS Year,
+	M AS Month,
+	MY AS MonthYear,
+	((Year(D)-1)*12 + Num(Month(D))) AS NumericMonthYear,
+		
+	'Q' & ceil(M / 3) AS Quarter,
+	week(D) AS Week,
+	weekday(D + 2) AS Weekday,
+	day(D) AS Day,
+	date(D, 'MM/DD') AS DateMMDD,
+
+// I add the year flags.
+	inyear(D, $(vToday), 0) * -1 AS CY,								// I flag the current year.
+	inyear(D, $(vToday), -1) * -1 AS FPY,							// I flag the first prior year.
+	inyear(D, $(vToday), -2) * -1 AS SPY,							// I flag the second prior year.
+	
+// I add the year-to-date flags.
+	inyeartodate(D, $(vToday), 0) * -1 AS CYTD,						// I flag the current year-to-date.
+	inyeartodate(D, $(vToday), -1) * -1 AS FPYTD,					// I flag the first prior year-to-date.
+	inyeartodate(D, $(vToday), -2) * -1 AS SPYTD					// I flag the second prior year-to-date.
+	
+//	Quarter flags
+//	inquarter(D, $(vToday), 0) * -1 AS CQ,							//Current quarter
+//	inquarter(D, $(vToday), -4) * -1 AS FPQ,						//First prior quarter, same quarter last year
+//	inquarter(D, $(vToday), -8) * -1 AS SPQ,						//Second prior quarter, same quarter two years ago	
+//	
+////	Quarter-to-date flags
+//	inquartertodate(D, $(vToday), 0) * -1 AS CQTD,					//Current quarter-to-date
+//	inquartertodate(D, $(vToday), -4) * -1 AS FPQTD,				//First prior quarter-to-date, same quarter last year
+//	inquartertodate(D, $(vToday), -8) * -1 AS SPQTD,				//Second prior quarter-to-date, same quarter two years ago	
+//	
+////	Month flags
+//	inmonth(D, $(vToday), 0) * -1 AS CM,							//Current month
+//	inmonth(D, $(vToday), -1) * -1 AS PM,							//Previous month
+//	inmonth(D, $(vToday), -12) * -1 AS FPM,							//First prior month, same month last year
+//	inmonth(D, $(vToday), -24) * -1 AS SPM,							//Second prior month, same month two years ago	
+//	
+////	Month-to-date flags
+//	inmonthtodate(D, $(vToday), 0) * -1 AS CMTD,					//Current month-to-date
+//	inmonthtodate(D, $(vToday), -1) * -1 AS PMTD,					//Previous month-to-date	
+//	inmonthtodate(D, $(vToday), -12) * -1 AS FPMTD,					//First prior month-to-date, same month last year
+//	inmonthtodate(D, $(vToday), -24) * -1 AS SPMTD,					//Second prior month-to-date, same month two years ago		
+//
+////	Week flags (use addmonths() to ensure proper week)
+////	Use inlunarweek() if the you want weeks (7-day periods) starting from January 1. This is different from the inweek() function
+//	inweek(D, $(vToday), 0) * -1 AS CW,								//Current week
+//	inweek(D, addmonths($(vToday), -12), 0) * -1 AS FPW,			//First prior quarter, same week last year	
+//	inweek(D, addmonths($(vToday), -24), 0) * -1 AS SPW,			//Second prior quarter, same week two years ago
+//	
+////	Week-to-date flags (use addmonths() to ensure proper week)
+////	Use inlunarweek() if the you want weeks (7-day periods) starting from January 1. This is different from the inweek() function
+//	inweektodate(D, $(vToday), 0) * -1 AS CWTD,						//Current week-to-date
+//	inweektodate(D, addmonths($(vToday), -12), 0) * -1 AS FPWTD,	//First prior week-to-date
+//	inweektodate(D, addmonths($(vToday), -24), 0) * -1 AS SPWTD,	//Second prior week-to-date	
+//
+////	Day flags (use addmonths() to ensure proper day)
+//	inday(D, $(vToday), 0) * -1 AS CD,								//Current day
+//	inday(D, addmonths($(vToday), -12), 0) * -1 AS FPD,				//First prior quarter, same day last year	
+//	inday(D, addmonths($(vToday), -24), 0) * -1 AS SPD,				//Second prior quarter, same day two years ago
+//
+////	Additional Week Flags
+//	inweek(D, $(vToday), -1) * -1 AS W1,							//One week ago
+//	inweek(D, $(vToday), -2) * -1 AS W2,							//Two weeks ago
+//	inweek(D, $(vToday), -3) * -1 AS W3,							//Three weeks ago
+//	inweek(D, $(vToday), -4) * -1 AS W4,							//Four weeks ago
+//	inweektodate(D, $(vToday), -1) * -1 AS W1TD,					//One week ago to date
+//	inweektodate(D, $(vToday), -2) * -1 AS W2TD,					//Two weeks ago to date
+//	inweektodate(D, $(vToday), -3) * -1 AS W3TD,					//Three weeks ago to date
+//	inweektodate(D, $(vToday), -4) * -1 AS W4TD						//Four weeks ago to date
+RESIDENT
+	DateIsland;
+
+// I drop the helper table of days.
+DROP TABLE DateIsland;
+
+
+// I stop the script here.
+exit script;
+
+
+
+
+
+

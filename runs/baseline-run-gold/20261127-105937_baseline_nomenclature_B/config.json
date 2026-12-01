@@ -1,0 +1,15 @@
+{
+  "run_id": "20261127-105937_baseline_nomenclature_B",
+  "mode": "baseline",
+  "model": "nomenclature",
+  "condition": "B",
+  "split": "gold",
+  "prompt_hash": "none",
+  "index_built_at": "2026-11-15T19:30:00",
+  "started_at": "2026-11-27T09:59:37+00:00",
+  "k": 10,
+  "reference_size": 5673,
+  "n_units": 300,
+  "sample": null,
+  "finished_at": "2026-11-27T09:59:37+00:00"
+}

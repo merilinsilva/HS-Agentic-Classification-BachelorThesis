@@ -1,0 +1,13 @@
+{
+  "run_id": "20261125-085302_fullcontext_gpt_B",
+  "mode": "fullcontext",
+  "model": "gpt",
+  "condition": "B",
+  "split": "gold",
+  "prompt_hash": "b9de88e0080e",
+  "index_built_at": "2026-11-15T19:30:00",
+  "started_at": "2026-11-25T07:53:02+00:00",
+  "units_n": 300,
+  "system_chars": 9098,
+  "finished_at": "2026-11-25T08:36:09+00:00"
+}

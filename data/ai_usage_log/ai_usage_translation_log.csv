@@ -1,0 +1,2 @@
+timestamp,script,deployment,input_file,output_file,calls,input_tokens,cached_input_tokens,output_tokens,total_tokens,price_input_chf_per_1m,price_cached_input_chf_per_1m,price_output_chf_per_1m,cost_chf
+2026-11-12T18:12:50,translate_excel.py,gpt-5.4,data/filtered_data/hs_review_sample_300_evaluated.xlsx,data/filtered_data/hs_review_sample_300_evaluated_en.xlsx,2,7530,0,6182,13712,2.08,0.21,12.46,0.09269

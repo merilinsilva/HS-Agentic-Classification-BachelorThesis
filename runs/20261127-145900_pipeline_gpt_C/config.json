@@ -1,0 +1,15 @@
+{
+  "run_id": "20261127-145900_pipeline_gpt_C",
+  "mode": "pipeline",
+  "model": "gpt",
+  "condition": "C",
+  "split": "test",
+  "prompt_hash": "9207fd413af2",
+  "index_built_at": "2026-11-15T19:30:00",
+  "started_at": "2026-11-27T13:59:00+00:00",
+  "rewrite": true,
+  "k": 8,
+  "n_units": 499,
+  "sample": 500,
+  "finished_at": "2026-11-27T14:28:52+00:00"
+}

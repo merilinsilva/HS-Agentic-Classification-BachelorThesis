@@ -1,0 +1,15 @@
+{
+  "run_id": "20261125-165807_agent_deepseek_B",
+  "mode": "agent",
+  "model": "deepseek",
+  "condition": "B",
+  "split": "gold",
+  "prompt_hash": "98dc399a6742",
+  "index_built_at": "2026-11-15T19:30:00",
+  "started_at": "2026-11-25T15:58:07+00:00",
+  "max_steps": 10,
+  "workflow": false,
+  "web": false,
+  "n_units": 300,
+  "finished_at": "2026-11-25T17:09:22+00:00"
+}

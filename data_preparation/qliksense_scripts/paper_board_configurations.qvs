@@ -1,0 +1,136 @@
+// This script exports the configuration of the board and paper materials.
+// I load the active E materials from the material dimension, then load their configuration
+// (one row per material and plant) with grade, thickness, dimensions, roll data, weights and
+// production attributes, and store the configurations as a CSV file in my transfer folder.
+
+// I set the number, money, date and locale formats for this app.
+SET ThousandSep='.';
+SET DecimalSep=',';
+SET MoneyThousandSep='.';
+SET MoneyDecimalSep=',';
+SET MoneyFormat='#.##0,00 €;-#.##0,00 €';
+SET TimeFormat='hh:mm:ss';
+SET DateFormat='DD. MM. YYYY.';
+SET TimestampFormat='DD. MM. YYYY. hh:mm:ss[.fff]';
+SET FirstWeekDay=0;
+SET BrokenWeeks=1;
+SET ReferenceDay=0;
+SET FirstMonthOfYear=1;
+SET CollationLocale='hr-HR';
+SET CreateSearchIndexOnReload=1;
+SET MonthNames='sij;velj;ožu;tra;svi;lip;srp;kol;ruj;lis;stu;pro';
+SET LongMonthNames='siječanj;veljača;ožujak;travanj;svibanj;lipanj;srpanj;kolovoz;rujan;listopad;studeni;prosinac';
+SET DayNames='pon;uto;sri;čet;pet;sub;ned';
+SET LongDayNames='ponedjeljak;utorak;srijeda;četvrtak;petak;subota;nedjelja';
+SET NumericalAbbreviation='3:k;6:M;9:G;12:T;15:P;18:E;21:Z;24:Y;-3:m;-6:μ;-9:n;-12:p;-15:f;-18:a;-21:z;-24:y';
+
+// I load the material dimension and keep only the active E materials.
+Material:
+LOAD
+    %Material_ID,
+    Material_Nr,
+    "Material Name Classification",
+    "Material Characteristics",
+    "Brand Name",
+    "Grade Code",
+    "TH (mm)",
+    "Density (g/cm3)",
+    "Product Standard",
+    "Standard roll size",
+    "Production plant 2",
+    "Production plant 3",
+    "Vendor / 3rd party",
+    "Global Product Manager",
+    "Customer SPEC",
+    "Thermal Upgrade System",
+    "Paper colour",
+    Nitrogen,
+    "Print variant",
+    Texture,
+    "Number of Plies",
+    "Number of folds",
+    "Air Permeability",
+    "Laminate Structure",
+    "POWER/DISSIPATION FACTOR",
+    "Status info",
+    "Product Category",
+    "Grade Name",
+    "Production plant 1",
+    "Grade Code (external)",
+    "Board machine",
+    MATERIAL_D,
+    MATERIAL_E,
+    MATERIAL_F,
+    MATERIAL_UKR,
+    Material,
+    "Material Text",
+    %ProductHierarchy_ID_MasterData,
+    Material_Type_SAP,
+    "Material Group",
+    "Material Type",
+    "Materialgroup 1",
+    "Materialgroup 2",
+    "Materialgroup 2 EN",
+    "Materialgroup 2 DE",
+    "Materialgroup 3",
+    "Material Name"
+FROM [lib://QlikView_Prod_QVDs/20_ETBA/99_Dimensional_Model/03_Dimensions/Material.qvd]
+(qvd)
+WHERE Left([%Material_ID], 1) = 'E'
+  AND [Status info] = 'Active';
+
+// I load the configuration of the board and paper materials (one row per material and plant),
+// but only for the materials I loaded above.
+Material_Config:
+LOAD
+    %Material_ID,
+    %Plant_ID                               AS [Cfg Plant],
+    %ConfigMaterial_ID                      AS [Cfg ConfigMaterial_ID],
+    TYPE                                    AS [Cfg Type],
+    SELF_CLASS                              AS [Cfg Class],
+
+    // I take the grade and the thickness.
+    Grade                                   AS [Cfg Grade],
+    [TH (mm)]                               AS [Cfg TH (mm)],
+    [TH (in)]                               AS [Cfg TH (in)],
+
+    // I take the board dimensions.
+    [L (mm)]                                AS [Cfg L (mm)],
+    [W (mm)]                                AS [Cfg W (mm)],
+    [L (in)]                                AS [Cfg L (in)],
+    [W (in)]                                AS [Cfg W (in)],
+    [SL (in)]                               AS [Cfg SL (in)],
+    [SW (in)]                               AS [Cfg SW (in)],
+
+    // I take the paper and roll data.
+    [GRM (G/M2)]                            AS [Cfg Grammage (g/m2)],
+    CORE                                    AS [Cfg Core],
+    [DI (mm)]                               AS [Cfg DI (mm)],
+    [DI (in)]                               AS [Cfg DI (in)],
+    [DO (MM)]                               AS [Cfg DO (mm)],
+    [DO (IN)]                               AS [Cfg DO (in)],
+    [L (m)]                                 AS [Cfg L (m)],
+    [L (ft)]                                AS [Cfg L (ft)],
+    [Radial build (mm)]                     AS [Cfg Radial build (mm)],
+    [Radial build (in)]                     AS [Cfg Radial build (in)],
+    [Roll volume conversion factor]         AS [Cfg Roll volume conv factor],
+
+    // I take the weights.
+    [Weight (kg)]                           AS [Cfg Weight (kg)],
+    [Weight (lb)]                           AS [Cfg Weight (lb)],
+    [Weight Net (kg)]                       AS [Cfg Weight Net (kg)],
+    [Weight Net (lb)]                       AS [Cfg Weight Net (lb)],
+    [Unit weight, net (kg)]                 AS [Cfg Unit weight net (kg)],
+    [Unit weight, net (lb)]                 AS [Cfg Unit weight net (lb)],
+
+    // I take the production attributes.
+    [Quantity (pc)]                         AS [Cfg Quantity (pc)],
+    [Off-cut factor (%)]                    AS [Cfg Off-cut factor (%)],
+    [Multilayer (Y/N)]                      AS [Cfg Multilayer (Y/N)],
+    [Glued (Y/N)]                           AS [Cfg Glued (Y/N)]
+FROM [lib://QlikView_Prod_QVDs/20_ETBA/99_Dimensional_Model/03_Dimensions/Config_FMATs.qvd]
+(qvd)
+WHERE Exists(%Material_ID);
+// I store the configurations as a CSV file in my transfer folder.
+STORE [Material_Config] INTO [lib://W-Transfer (wicor_nob6702)/Transfer/Qlik-Meri/Material_Configs.csv](txt);
+

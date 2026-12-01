@@ -1,0 +1,1 @@
+- web_search: to research a set of defined websites to understand a product and recheck nomenclature websites. Don't rely on it solely for code decision, classify with the nomenclature tools and notes, and verify the code with get_code.

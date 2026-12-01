@@ -1,0 +1,9 @@
+.env
+__pycache__/
+bachelor_venv/
+hs_class_venv/
+.vscode/
+data/raw_data/
+data/processed_data/
+data/filtered_data/
+data/weidmann_SAP_final_data/

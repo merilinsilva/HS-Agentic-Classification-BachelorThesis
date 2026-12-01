@@ -1,0 +1,14 @@
+,system,n_steps,n,accuracy,forced
+0,agent|gpt|B,3.0,23,0.4348,0.0
+1,agent|gpt|B,4.0,479,0.2213,0.0
+2,agent|gpt|B,5.0,332,0.1566,0.0
+3,agent|gpt|B,6.0,49,0.102,0.0
+4,agent|gpt|B,7.0,12,0.0,0.0
+5,agent|gpt|B,8.0,4,0.25,0.0
+6,agent|gpt|B,9.0,1,0.0,0.0
+7,agent|gpt|B|tips,0.0,14,0.0,0.0
+8,agent|gpt|B|tips,4.0,211,0.4882,0.0
+9,agent|gpt|B|tips,5.0,622,0.3167,0.0
+10,agent|gpt|B|tips,6.0,40,0.15,0.0
+11,agent|gpt|B|tips,7.0,10,0.1,0.0
+12,agent|gpt|B|tips,8.0,3,0.0,0.0

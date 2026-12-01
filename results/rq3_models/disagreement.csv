@@ -1,0 +1,5 @@
+system,n,system=expert,consensus=expert,system=consensus,all_three_agree,corrects_sap,breaks_sap,all_differ
+agent|deepseek|B,300,0.1567,0.31,0.2267,0.0967,0.06,0.2133,0.5
+agent|gpt|B,300,0.19,0.31,0.2067,0.1133,0.0767,0.1967,0.52
+agent|kimi|B,300,0.1467,0.31,0.1733,0.0833,0.0633,0.2267,0.5367
+agent|qwen|B,300,0.07,0.31,0.1533,0.0567,0.0133,0.2533,0.58

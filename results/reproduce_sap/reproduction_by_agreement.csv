@@ -1,0 +1,17 @@
+,system,plants,n,reproduces_sap
+0,agent|gpt|A,all agree,407,0.1597
+1,agent|gpt|A,disagree,92,0.0761
+2,agent|gpt|B,all agree,407,0.2113
+3,agent|gpt|B,disagree,92,0.3804
+4,agent|gpt|C,all agree,407,0.2899
+5,agent|gpt|C,disagree,92,0.4348
+6,baseline|knn|B,all agree,407,0.9361
+7,baseline|knn|B,disagree,92,0.6522
+8,baseline|majority|B,all agree,407,0.5921
+9,baseline|majority|B,disagree,92,0.4239
+10,pipeline|gpt|A,all agree,407,0.1867
+11,pipeline|gpt|A,disagree,92,0.0217
+12,pipeline|gpt|B,all agree,407,0.1867
+13,pipeline|gpt|B,disagree,92,0.0978
+14,pipeline|gpt|C,all agree,407,0.113
+15,pipeline|gpt|C,disagree,92,0.0978

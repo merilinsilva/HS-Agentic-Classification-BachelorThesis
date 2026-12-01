@@ -1,0 +1,15 @@
+{
+  "run_id": "20261124-151230_agent_gpt_C",
+  "mode": "agent",
+  "model": "gpt",
+  "condition": "C",
+  "split": "dev",
+  "prompt_hash": "cccd3d831522",
+  "index_built_at": "2026-11-15T19:30:00",
+  "started_at": "2026-11-24T14:12:30+00:00",
+  "max_steps": 10,
+  "workflow": false,
+  "web": false,
+  "n_units": 60,
+  "finished_at": "2026-11-24T14:53:02+00:00"
+}

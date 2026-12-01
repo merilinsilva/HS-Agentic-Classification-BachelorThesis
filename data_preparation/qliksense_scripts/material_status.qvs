@@ -1,0 +1,14 @@
+// This script exports the status of every material.
+// I load the material ID and its status info from the material dimension
+// and store the result as a CSV file in my transfer folder.
+
+// I load the material ID and the status info of all materials.
+Material_Status:
+LOAD
+    %Material_ID AS "Material ID",
+    "Status info"
+FROM [lib://QlikView_Prod_QVDs/20_ETBA/99_Dimensional_Model/03_Dimensions/Material.qvd]
+(qvd);
+
+// I store the table as a CSV file in my transfer folder.
+STORE [Material_Status] INTO [lib://W-Transfer (wicor_nob6702)/Transfer/Qlik-Meri/Material_Status.csv] (txt);

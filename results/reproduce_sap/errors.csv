@@ -1,0 +1,9 @@
+system,correct,invalid_code,no_decision,wrong_chapter,wrong_heading,wrong_subheading,wrong_but_label_seen,wrong_notes_not_checked
+agent|gpt|A,0.1443,0.0,0.0341,0.493,0.3046,0.024,0.2482,0.0468
+agent|gpt|B,0.2425,0.0,0.012,0.3727,0.3166,0.0561,0.3889,0.0185
+agent|gpt|C,0.3166,0.0,0.006,0.3828,0.2505,0.0441,0.4809,0.0088
+baseline|knn|B,0.8838,0.0,0.0,0.0962,0.01,0.01,,
+baseline|majority|B,0.5611,0.0,0.0,0.4389,0.0,0.0,,
+pipeline|gpt|A,0.1563,0.0,0.0,0.5531,0.2766,0.014,0.0523,1.0
+pipeline|gpt|B,0.1703,0.002,0.0,0.5772,0.2064,0.0441,0.0918,1.0
+pipeline|gpt|C,0.1102,0.008,0.0,0.5431,0.2806,0.0581,0.0653,1.0

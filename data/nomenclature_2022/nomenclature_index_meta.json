@@ -1,0 +1,12 @@
+{
+  "source_file": "/Users/merilinsousasilva/Documents/SemestersUZH/BachelorThesis/BachelorThesis_Code/data/nomenclature_2022/hs_nomenclature_2022.xlsx",
+  "source_sha256": "631785e673001a6ecdc62544c7f3291fd71bbf3ffb1bd4b4e106eef8fddafb72",
+  "nomenclature": "HS 2022 (WCO)",
+  "embedding_deployment": "text-embedding-3-small",
+  "embedding_model_version": "1",
+  "api_version": "2024-10-21",
+  "embedding_dim": 1536,
+  "built_at": "2026-11-15T19:30:00",
+  "tokenizer": "bpe_cl100k",
+  "tokenizer_description": "regex + NLTK stop words + tiktoken BPE cl100k_base"
+}

@@ -1,0 +1,18 @@
+{
+  "run_id": "20261127-024202_agent_gpt_B",
+  "mode": "agent",
+  "model": "gpt",
+  "condition": "B",
+  "split": "gold",
+  "prompt_hash": "ac94f513831a",
+  "index_built_at": "2026-11-15T19:30:00",
+  "started_at": "2026-11-27T01:42:02+00:00",
+  "max_steps": 10,
+  "workflow": true,
+  "web": false,
+  "knn": false,
+  "n_units": 300,
+  "tips": false,
+  "sample": null,
+  "finished_at": "2026-11-27T02:57:23+00:00"
+}

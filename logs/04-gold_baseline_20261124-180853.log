@@ -1,0 +1,15 @@
+=== 04-gold_baseline started 2026-11-24T18:08:53+01:00 ===
+Packages up to date
+python: Python 3.12.16
+settings: MAIN_MODEL=gpt BEST_CONDITION=B MAX_STEPS=10 REPS=3 MAIN_WORKFLOW=''
+run saves as 20261124-180901_baseline_majority_A
+majority | gold | condition A: top1 22.0%, top3 25.3% | (n=300)
+run saves as 20261124-180906_baseline_knn_A
+knn | gold | condition A: top1 34.0%, top3 36.7% | (n=300)
+run saves as 20261124-181012_baseline_knn_B
+knn | gold | condition B: top1 36.7%, top3 39.7% | (n=300)
+run saves as 20261124-181132_baseline_knn_C
+knn | gold | condition C: top1 37.7%, top3 41.0% | (n=300)
+run saves as 20261124-181137_baseline_nomenclature_B
+nomenclature | gold | condition B: top1 0.0%, top3 100.0% | (n=300)
+-- gold baselines done --

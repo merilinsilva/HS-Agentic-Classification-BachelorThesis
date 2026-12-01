@@ -1,0 +1,2 @@
+,system_a,system_b,n,reps_a,reps_b,acc_a,acc_b,diff,diff_ci_low,diff_ci_high,p,only_a_correct_rep0,only_b_correct_rep0,p_mcnemar_rep0,p_holm,significant,p_mcnemar_rep0_holm
+0,agent|gpt|B,agent|gpt|B|knn,300,3,3,0.1933,0.2533,0.06,0.0233,0.0967,0.0011,18,38,0.0105,0.0011,True,0.0105
